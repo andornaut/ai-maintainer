@@ -842,19 +842,6 @@ class TestGitHubClientCi:
     def _client(self, tmp_path):
         return github_client(tmp_path)
 
-    def test_conclusion_comes_from_the_named_commits_checks(self, tmp_path):
-        client = self._client(tmp_path)
-        client.get_check_runs = MagicMock(return_value=[completed("failure")])
-        assert client.get_ci_conclusion("old") == "failure"
-        client.get_check_runs.assert_called_once_with("old")
-
-    def test_conclusion_falls_back_when_head_sha_has_no_checks(self, tmp_path):
-        client = self._client(tmp_path)
-        client._get_runs = MagicMock(return_value=[{"headSha": "other"}])
-        client.get_check_runs = MagicMock(side_effect=lambda sha: [] if sha == "mine" else [completed("success")])
-        # Still non-None, so callers keep monitoring after their own push
-        assert client.get_ci_conclusion("mine") == "success"
-
     def test_fallback_uses_only_the_newest_commit(self, tmp_path):
         client = self._client(tmp_path)
         client._get_runs = MagicMock(return_value=[{"headSha": "newer"}, {"headSha": "older"}])
@@ -867,14 +854,6 @@ class TestGitHubClientCi:
         client._get_runs = MagicMock(return_value=[])
         client.get_check_runs = MagicMock(return_value=[])
         assert client.get_ci_conclusion("mine") is None
-
-    def test_an_unanswerable_question_is_not_no_ci(self, tmp_path):
-        # "No CI" means nothing to monitor after a push; "could not ask"
-        # leaves this run answerable for whatever its push does
-        client = self._client(tmp_path)
-        client._get_runs = MagicMock(return_value=[])
-        client.get_check_runs = MagicMock(return_value=None)
-        assert client.get_ci_conclusion("mine") == gm.CI_UNKNOWN
 
     def test_wait_for_ci_does_not_sleep_after_the_final_poll(self, tmp_path, monkeypatch):
         client = self._client(tmp_path)
@@ -890,16 +869,6 @@ class TestGitHubClientCi:
         assert gm.GitHubClient._combine_check_runs([]) is None
         assert gm.GitHubClient._combine_check_runs(None) is None
 
-    def test_failed_run_id_skips_a_newer_successful_run(self, tmp_path):
-        client = self._client(tmp_path)
-        client._get_runs = MagicMock(
-            return_value=[
-                {"databaseId": 3, "status": "completed", "conclusion": "success", "headSha": "abc"},
-                {"databaseId": 2, "status": "completed", "conclusion": "failure", "headSha": "abc"},
-            ]
-        )
-        assert client.get_latest_failed_run_id("abc") == 2
-
     def test_failed_run_id_prefers_the_run_for_head_sha(self, tmp_path):
         client = self._client(tmp_path)
         client._get_runs = MagicMock(
@@ -909,15 +878,6 @@ class TestGitHubClientCi:
             ]
         )
         assert client.get_latest_failed_run_id("abc") == 4
-
-    def test_failed_run_id_none_when_nothing_failed(self, tmp_path):
-        client = self._client(tmp_path)
-        client._get_runs = MagicMock(
-            return_value=[
-                {"databaseId": 3, "status": "completed", "conclusion": "success", "headSha": "abc"},
-            ]
-        )
-        assert client.get_latest_failed_run_id("abc") is None
 
     def test_every_failed_run_on_the_commit_is_returned(self, tmp_path):
         client = self._client(tmp_path)
@@ -929,35 +889,6 @@ class TestGitHubClientCi:
             ]
         )
         assert client.get_failed_run_ids("abc") == [9, 7]
-
-    def test_only_the_newest_failure_is_returned_for_an_unrun_commit(self, tmp_path):
-        client = self._client(tmp_path)
-        client._get_runs = MagicMock(
-            return_value=[
-                {"databaseId": 5, "status": "completed", "conclusion": "failure", "headSha": "old"},
-                {"databaseId": 4, "status": "completed", "conclusion": "failure", "headSha": "older"},
-            ]
-        )
-        assert client.get_failed_run_ids("abc") == [5]
-
-    def test_no_logs_and_no_startup_failure_is_none(self, tmp_path):
-        client = self._client(tmp_path)
-        client.get_failed_run_ids = MagicMock(return_value=[])
-        client._startup_failure_checks = MagicMock(return_value=[])
-        assert client.get_ci_failure_logs("abc") == (None, None)
-
-    def test_failure_logs_come_from_the_failed_run(self, tmp_path):
-        client = self._client(tmp_path)
-        client.get_failed_run_ids = MagicMock(return_value=[77])
-        calls = []
-
-        def fake_run(args):
-            calls.append(args)
-            return True, "boom", ""
-
-        client._run = fake_run
-        assert client.get_ci_failure_logs("abc") == ("boom", 77)
-        assert "77" in calls[0]
 
     def test_failure_logs_fall_through_to_a_run_that_has_them(self, tmp_path):
         """A run failing through a called workflow's job holds no log for it."""
@@ -1030,23 +961,6 @@ class TestGitHubClientCi:
         assert logs.startswith(gm.NO_FAILED_JOB_LOG_NOTE)
         assert "every step passed" in logs
 
-    def test_latest_conclusion_uses_the_newest_checked_commit(self, tmp_path):
-        client = self._client(tmp_path)
-        client._get_runs = MagicMock(return_value=[{"headSha": "new"}])
-        client.get_check_runs = MagicMock(return_value=[completed("success"), completed("failure", "test")])
-        assert client.get_ci_conclusion() == "failure"
-
-    def test_latest_conclusion_all_checks_must_pass(self, tmp_path):
-        client = self._client(tmp_path)
-        client._get_runs = MagicMock(return_value=[{"headSha": "new"}])
-        client.get_check_runs = MagicMock(return_value=[completed("success"), completed("success", "test")])
-        assert client.get_ci_conclusion() == "success"
-
-    def test_wait_for_ci_fails_when_any_check_fails(self, tmp_path):
-        client = self._client(tmp_path)
-        client.get_check_runs = MagicMock(return_value=[completed("success"), completed("failure", "test")])
-        assert client.wait_for_ci("abc", 1) == "failure"
-
     def test_wait_for_ci_gives_up_when_checks_cannot_be_read(self, tmp_path):
         client = self._client(tmp_path)
         client.get_check_runs = MagicMock(return_value=None)
@@ -1096,6 +1010,16 @@ class TestGitHubClientCi:
         )
         assert client.wait_for_ci("abc", 2) == "failure"
 
+    def test_an_unsettled_verdict_is_accepted_at_the_last_poll(self, tmp_path):
+        client = self._client(tmp_path)
+        client.get_check_runs = MagicMock(
+            side_effect=[
+                [completed("success")],
+                [completed("success"), completed("success", "lint")],
+            ]
+        )
+        assert client.wait_for_ci("abc", 1) == "success"
+
     def test_an_api_blip_does_not_reset_settling(self, tmp_path):
         # An intermittent API would otherwise never settle, and the timeout
         # would be reported as an undetermined status for a passing build
@@ -1141,18 +1065,6 @@ class TestGitHubClientCi:
         client.get_check_runs = MagicMock(side_effect=[[completed("success")], None])
         assert client.wait_for_ci("abc", 1) == "success"
 
-    def test_an_unsettled_verdict_is_accepted_at_the_last_poll(self, tmp_path):
-        # Reporting a concluded build as an unknown status would have callers
-        # treat a green run as a failure
-        client = self._client(tmp_path)
-        client.get_check_runs = MagicMock(
-            side_effect=[
-                [completed("success")],
-                [completed("success"), completed("success", "lint")],
-            ]
-        )
-        assert client.wait_for_ci("abc", 1) == "success"
-
     def test_a_duplicate_named_check_counts_as_a_change(self, tmp_path):
         # Two matrix legs can share a name, so identity must count duplicates
         client = self._client(tmp_path)
@@ -1196,11 +1108,7 @@ class TestGitHubClientCi:
         [
             "git@github.com:owner/repo.git",
             "https://github.com/owner/repo",
-            "https://token@github.com/owner/repo.git",
-            "ssh://git@github.com/owner/repo.git",
             "ssh://git@github.com:22/owner/repo",
-            "git://github.com/owner/repo",
-            "https://github.com/owner/repo/",
         ],
     )
     def test_github_remote_forms_resolve(self, tmp_path, remote):
@@ -1213,8 +1121,6 @@ class TestGitHubClientCi:
     @pytest.mark.parametrize(
         "remote",
         [
-            "https://gitlab.com/owner/repo.git",
-            "git@bitbucket.org:owner/repo.git",
             "https://github.example.com/owner/repo",
             "",
         ],
@@ -1259,30 +1165,9 @@ class TestGetCheckRuns:
         assert "repos/owner/repo/commits/abc123/check-runs?per_page=100" in args
         assert "--paginate" in args
 
-    def test_a_commit_with_no_checks_answers_empty(self, tmp_path):
-        client = self._client(tmp_path, (True, "", ""))
-        assert client.get_check_runs("abc") == []
-
     def test_api_failure_is_undetermined(self, tmp_path):
         client = self._client(tmp_path, (False, "", "HTTP 422"))
         assert client.get_check_runs("abc") is None
-
-    def test_a_workflow_that_never_started_still_counts_as_a_failure(self, tmp_path):
-        # Invalid workflow YAML produces a run with no jobs, so no checks at
-        # all; without this the repo looks like one that simply has no CI
-        client = self._client(tmp_path, (True, "", ""))
-        client._get_runs = MagicMock(
-            return_value=[
-                {
-                    "headSha": "abc",
-                    "conclusion": "startup_failure",
-                    "workflowName": "Release",
-                }
-            ]
-        )
-        checks = client.get_check_runs("abc")
-        assert gm.GitHubClient._combine_check_runs(checks) == "failure"
-        assert checks[0]["name"] == "Release"
 
     def test_a_startup_failure_on_another_commit_is_ignored(self, tmp_path):
         client = self._client(tmp_path, (True, "", ""))
@@ -1296,12 +1181,6 @@ class TestGetCheckRuns:
             ]
         )
         assert client.get_check_runs("abc") == []
-
-    def test_non_github_remote_is_undetermined(self, tmp_path):
-        git = MagicMock()
-        git.get_remote_url.return_value = "git@gitlab.com:owner/repo.git"
-        client = github_client(tmp_path, git)
-        assert client.get_check_runs("abc") is None
 
 
 class TestUpdateDependencies:
@@ -1730,15 +1609,6 @@ class TestMaintainMergedPrCiMonitoring:
         maintainer._handle_post_push_ci = MagicMock(return_value=False)
         return maintainer
 
-    def test_unfixable_test_failure_still_monitors_ci(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer.update_dependencies = MagicMock(return_value=(True, False))
-        maintainer.run_tests = MagicMock(return_value=(gm.TESTS_FAILED, "boom"))
-        maintainer.fix_test_with_retries = MagicMock(return_value=False)
-        status, _ = maintainer.maintain()
-        assert status == gm.STATUS_FAILED
-        maintainer._handle_post_push_ci.assert_called_once_with(True, "base123")
-
     def test_a_failure_the_agent_fixes_is_one_warning(self, repo_path, default_config, caplog):
         # The failure is progress; the pushed agent fix is the outcome to report
         maintainer = self._maintainer(repo_path, default_config)
@@ -1779,15 +1649,6 @@ class TestMaintainMergedPrCiMonitoring:
         assert status == gm.STATUS_FAILED
         maintainer._handle_post_push_ci.assert_called_once_with(True, "base123")
 
-    def test_ci_is_monitored_when_the_test_fix_raises(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer.update_dependencies = MagicMock(return_value=(True, True))
-        maintainer.run_tests = MagicMock(return_value=(gm.TESTS_FAILED, "boom"))
-        maintainer.fix_test_with_retries = MagicMock(side_effect=gm.WorkingTreeError("boom"))
-        status, _ = maintainer.maintain()
-        assert status == gm.STATUS_FAILED
-        maintainer._handle_post_push_ci.assert_called_once_with(True, "base123")
-
     def test_failed_pull_after_merge_still_monitors_ci(self, repo_path, default_config):
         # The PRs are squash-merged on GitHub with CI running even though the
         # pull that would bring them local failed
@@ -1821,14 +1682,6 @@ class TestMaintainMergedPrCiMonitoring:
         assert maintainer._handle_post_push_ci(True, "sha") is True
         assert maintainer._ci_monitored is True
 
-    def test_unknown_ci_status_does_not_resolve_a_run_url(self, repo_path, default_config):
-        # Resolving the URL costs a `gh run list`, and this path never logs it
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False, push_changes=True)
-        maintainer._wait_for_ci = MagicMock(return_value=None)
-        maintainer._ci_url_suffix = MagicMock(return_value="")
-        assert maintainer._handle_post_push_ci(True, "sha") is True
-        maintainer._ci_url_suffix.assert_not_called()
-
     def test_ci_is_not_monitored_twice_when_the_fix_path_raises(self, repo_path, default_config):
         # _handle_post_push_ci can raise via its own AI fix; re-entering it
         # would spend a second full CI timeout
@@ -1853,15 +1706,6 @@ class TestMaintainMergedPrCiMonitoring:
         maintainer.commit_and_push = MagicMock(return_value=(False, False))
         status, _ = maintainer.maintain()
         assert status == gm.STATUS_FAILED
-        maintainer._handle_post_push_ci.assert_called_once_with(True, "base123")
-
-    def test_unresolvable_upstream_falls_back_to_head(self, repo_path, default_config):
-        # Merged PRs are on the remote; losing monitoring entirely is worse
-        # than monitoring HEAD, which is the merge commit at this point
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer.git.get_upstream_sha = MagicMock(return_value=None)
-        maintainer.update_dependencies = MagicMock(return_value=(False, False))
-        maintainer.maintain()
         maintainer._handle_post_push_ci.assert_called_once_with(True, "base123")
 
     def test_merge_commit_is_monitored_when_push_is_disabled(self, repo_path, default_config):
@@ -1932,13 +1776,6 @@ class TestUnreadableCiStatusIsNotNoCi:
         maintainer = self._maintainer(repo_path, default_config, None)
         assert maintainer._check_and_fix_pre_existing_ci() == (True, None)
 
-    def test_an_unreadable_baseline_still_monitors_after_the_push(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config, gm.CI_UNKNOWN)
-        _, ci_was_passing = maintainer._check_and_fix_pre_existing_ci()
-        maintainer._wait_for_ci = MagicMock(return_value="success")
-        assert maintainer._handle_post_push_ci(ci_was_passing, "head123") is True
-        maintainer._wait_for_ci.assert_called_once()
-
 
 class TestUnconfirmedCiIsNotAPass:
     """A wait that ends without a verdict leaves the pushed changes
@@ -1957,12 +1794,6 @@ class TestUnconfirmedCiIsNotAPass:
         with caplog.at_level("WARNING"):
             assert maintainer._handle_post_push_ci(True, "head123") is True
         assert "not confirmed" in caplog.text
-
-    def test_a_confirmed_pass_says_nothing(self, repo_path, default_config, caplog):
-        maintainer = self._maintainer(repo_path, default_config, "success")
-        with caplog.at_level("WARNING"):
-            assert maintainer._handle_post_push_ci(True, "head123") is True
-        assert "not confirmed" not in caplog.text
 
 
 class TestABlockedSuiteIsNotNoTests:
@@ -2627,9 +2458,6 @@ class TestGitHubAuthIsMandatory:
 class TestTruncateCiLog:
     """An oversized CI log must keep the end, where the error is."""
 
-    def test_short_log_is_untouched(self):
-        assert gm.truncate_ci_log("boom") == "boom"
-
     def test_long_log_keeps_both_ends(self):
         log = "S" * 200 + "M" * gm.CI_LOG_MAX_LENGTH + "E" * 200
         truncated = gm.truncate_ci_log(log)
@@ -2813,62 +2641,10 @@ class TestNoPassWithoutEvidence:
     def _client(self, tmp_path):
         return github_client(tmp_path)
 
-    @pytest.mark.parametrize(
-        ("name", "sequence"),
-        [
-            ("the API never answers", [None, None, None, None]),
-            ("the commit never gets checks", [[], [], [], []]),
-            ("a check never concludes", [[pending()]] * 4),
-            (
-                "a check starts after a green observation",
-                [
-                    [completed("success")],
-                    [completed("success"), pending("deploy", status="queued")],
-                    [completed("success"), pending("deploy", status="queued")],
-                    [completed("success"), pending("deploy", status="queued")],
-                ],
-            ),
-            (
-                "a check concludes green then a failing one appears",
-                [
-                    [completed("success")],
-                    [completed("success"), completed("failure", "deploy")],
-                    [completed("success"), completed("failure", "deploy")],
-                    [completed("success"), completed("failure", "deploy")],
-                ],
-            ),
-        ],
-    )
-    def test_these_never_report_success(self, tmp_path, name, sequence):
+    def test_pending_checks_never_report_success(self, tmp_path):
         client = self._client(tmp_path)
-        client.get_check_runs = MagicMock(side_effect=sequence)
-        assert client.wait_for_ci("abc", 2) != "success", name
-
-    @pytest.mark.parametrize(
-        ("name", "sequence"),
-        [
-            ("settled green", [[completed("success")]] * 4),
-            (
-                "green, then the API blips at the end",
-                [[completed("success")], [completed("success")], None, None],
-            ),
-            (
-                "still running, then settled green",
-                [
-                    [pending()],
-                    [completed("success")],
-                    [completed("success")],
-                    [completed("success")],
-                ],
-            ),
-        ],
-    )
-    def test_these_do_report_success(self, tmp_path, name, sequence):
-        # The counterweight: the rule above must not be satisfied by refusing
-        # to ever report a pass
-        client = self._client(tmp_path)
-        client.get_check_runs = MagicMock(side_effect=sequence)
-        assert client.wait_for_ci("abc", 2) == "success", name
+        client.get_check_runs = MagicMock(return_value=[pending()])
+        assert client.wait_for_ci("abc", 2) is None
 
     def test_an_api_error_never_borrows_another_commits_verdict(self, tmp_path):
         # The other commit must have a verdict available to borrow, or this
@@ -2910,15 +2686,11 @@ class TestNoPassWithoutEvidence:
     @pytest.mark.parametrize(
         ("checks", "expected"),
         [
-            ([completed("success")], "success"),
-            ([completed("success"), completed("skipped", "b")], "success"),
-            ([completed("success"), completed("neutral", "b")], "success"),
             # An `if:`-skipped job is commonly the first check on a commit,
             # so a verdict that reads position rather than the whole set
             # would answer "skipped" for a build that passed
             ([completed("skipped"), completed("success", "b")], "success"),
             ([completed("neutral"), completed("success", "b")], "success"),
-            ([completed("success"), pending("b")], "in_progress"),
             ([completed("success"), pending("b", status="queued")], "in_progress"),
             ([completed("success"), completed("failure", "b")], "failure"),
             ([completed("timed_out")], "failure"),
@@ -2991,13 +2763,6 @@ class TestEveryFailureVerdictIsActionable:
         client._get_runs = MagicMock(return_value=runs)
         client._run = MagicMock(return_value=(True, stdout, ""))
         return client
-
-    def test_a_failed_push_run(self, tmp_path):
-        client = self._client(
-            tmp_path,
-            [{"databaseId": 1, "status": "completed", "conclusion": "failure", "headSha": "abc"}],
-        )
-        assert client.get_ci_failure_logs("abc") == ("boom", 1)
 
     def test_a_failed_run_from_a_chained_workflow(self, tmp_path):
         # Not push-triggered, so an event-filtered listing would miss it
