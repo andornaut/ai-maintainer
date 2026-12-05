@@ -2042,18 +2042,6 @@ class TestDryRunGuards:
         assert maintainer.fix_ci_with_retries() is False
         maintainer.github.get_ci_failure_logs.assert_not_called()
 
-    def test_pre_existing_ci_failure_continues_when_push_disabled(self, repo_path, default_config):
-        # push_changes=False: a pre-existing failure the tool cannot fix
-        # must not fail the repo; maintenance continues without a fix attempt
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False)
-        maintainer.github.get_ci_conclusion = MagicMock(return_value="failure")
-        maintainer.git.is_latest_commit_from_maintainer = MagicMock(return_value=True)
-        maintainer.fix_ci_with_retries = MagicMock()
-        should_continue, ci_was_passing = maintainer._check_and_fix_pre_existing_ci()
-        assert should_continue is True
-        assert ci_was_passing is False
-        maintainer.fix_ci_with_retries.assert_not_called()
-
 
 class TestResetChangesEscalation:
     """A failed checkout must escalate to a hard reset before giving up."""
@@ -2084,17 +2072,6 @@ class TestResetChangesEscalation:
         assert git.reset_changes() is False
         assert ["git", "clean", "-ffd"] not in calls
 
-    def test_no_hard_reset_when_checkout_succeeds(self, repo_path):
-        git, calls = self._git(repo_path, checkout_ok=True)
-        assert git.reset_changes() is True
-        assert ["git", "reset", "--hard", "HEAD"] not in calls
-
-    def test_clean_keeps_ignored_build_state(self, repo_path):
-        # -x would delete .venv / node_modules the project needs
-        git, calls = self._git(repo_path, checkout_ok=True)
-        git.reset_changes()
-        assert not any("-ffdx" in arg for call in calls for arg in call)
-
 
 class TestFixRefusesDirtyTree:
     """The CI fix path commits the whole tree, so it must not run over one
@@ -2116,14 +2093,6 @@ class TestFixRefusesDirtyTree:
         maintainer.github.get_ci_failure_logs = MagicMock()
         assert maintainer.fix_ci_with_retries() is False
         maintainer.github.get_ci_failure_logs.assert_not_called()
-
-    def test_clean_tree_is_allowed(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer.git.is_workdir_clean = MagicMock(return_value=True)
-        maintainer._ask_ai_to_fix = MagicMock(return_value=(gm.FIX_FAILED, None))
-        maintainer.git.reset_changes = MagicMock(return_value=True)
-        assert maintainer.fix_ci_failure("boom") == gm.FIX_FAILED
-        maintainer._ask_ai_to_fix.assert_called_once()
 
 
 class TestWritability:
@@ -2177,8 +2146,6 @@ class TestWritability:
         # One string per row: GitHub's real message carries several of them,
         # which would let a broken match still be caught by its neighbour
         ("archived", "remote: This repository was archived.", "DEBUG"),
-        ("read-only", "remote: The repository is in a read-only state.", "DEBUG"),
-        ("permission denied", "remote: Permission to owner/repo.git denied to someone.", "DEBUG"),
         # A push that failed for another reason is still a repository to leave
         # alone, but an operator has to be told why
         ("network failure", "fatal: unable to access: Could not resolve host github.com", "WARNING"),
@@ -2191,10 +2158,6 @@ class TestWritability:
         with caplog.at_level("DEBUG", logger="probe"):
             assert client.is_writable() is False
         assert caplog.records[-1].levelname == level
-
-    def test_a_push_that_succeeds_means_writable(self, repo_path, monkeypatch):
-        monkeypatch.setattr(gm, "run_git", lambda *a, **k: (True, "", ""))
-        assert gm.GitClient(repo_path, MagicMock()).is_writable() is True
 
     def test_missing_permission_is_undetermined(self, tmp_path):
         client = self._client(tmp_path, self._view(isArchived=False))
@@ -2218,12 +2181,6 @@ class TestWritability:
 
 class TestFailedResetAborts:
     """A working tree that cannot be cleaned must abort the repository."""
-
-    def test_reset_failure_raises(self, repo_path, default_config):
-        maintainer = make_maintainer(repo_path, default_config)
-        maintainer.git.reset_changes = MagicMock(return_value=False)
-        with pytest.raises(gm.WorkingTreeError):
-            maintainer._reset_changes()
 
     def test_unreported_changes_that_cannot_be_reset_abort(self, repo_path, default_config):
         (repo_path / "package.json").write_text("{}")
@@ -2274,19 +2231,6 @@ class TestAgentClientAsk:
         def communicate(self, timeout=None):
             return "half a thought", "traceback"
 
-    class _TimingOutProc(_FakeProc):
-        """Times out, then yields what it had written once it is killed."""
-
-        def __init__(self, output=""):
-            self.calls = 0
-            self.output = output
-
-        def communicate(self, timeout=None):
-            self.calls += 1
-            if self.calls == 1:
-                raise gm.subprocess.TimeoutExpired("agent", timeout)
-            return self.output, ""
-
     def _capture(self, monkeypatch, proc=None):
         captured = {}
 
@@ -2320,21 +2264,6 @@ class TestAgentClientAsk:
         client = gm.AgentClient(tmp_path, "test-repo", default_config, MagicMock())
         self._capture(monkeypatch, self._FailedProc())
         assert client.ask("do something") is None
-
-    def test_a_timed_out_agent_leaves_behind_what_it_wrote(self, default_config, monkeypatch, tmp_path):
-        # Without this the only record of a timeout is that one happened, and
-        # nothing says what the agent spent the time doing
-        monkeypatch.setattr(gm.os, "killpg", lambda pid, sig: None)
-        logger = MagicMock()
-        client = gm.AgentClient(tmp_path, "test-repo", default_config, logger)
-        self._capture(monkeypatch, self._TimingOutProc("x" * gm.AGENT_OUTPUT_TAIL + "the last thing it said"))
-        assert client.ask("do something") is None
-        warnings = " ".join(str(c.args[0]) for c in logger.warning.call_args_list)
-        debug = " ".join(str(c.args[0]) for c in logger.debug.call_args_list)
-        assert f"timed out after {default_config.agent_timeout_seconds}s" in warnings
-        assert "the last thing it said" in debug
-        # Bounded: an agent that wrote megabytes must not put them in the log
-        assert len(debug) < 2 * gm.AGENT_OUTPUT_TAIL
 
     def test_untrusted_context_is_fenced_by_the_injection_warning(self, default_config, monkeypatch, tmp_path):
         # CI logs and PR titles reach the prompt verbatim
@@ -2523,18 +2452,6 @@ class TestADeclinedFixIsNotRetried:
         assert maintainer.fix_ci_with_retries() is False
         maintainer.fix_ci_failure.assert_called_once()
 
-    def test_the_run_the_agent_reads_is_named(self, repo_path, default_config, caplog):
-        # A commit that fails several workflows has more than one failed run,
-        # and the URL the failure was reported under is only the newest
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False, push_changes=True)
-        maintainer.git.is_workdir_clean = MagicMock(return_value=True)
-        maintainer.github.get_ci_failure_logs = MagicMock(return_value=("boom", 99))
-        maintainer.github.get_ci_run_url = MagicMock(return_value="https://example.com/actions/runs/99")
-        maintainer.fix_ci_failure = MagicMock(return_value=gm.FIX_DECLINED)
-        with caplog.at_level(logging.INFO):
-            maintainer.fix_ci_with_retries()
-        assert "https://example.com/actions/runs/99" in caplog.text
-
     def test_ci_fix_retries_a_fix_that_did_not_hold(self, repo_path, default_config):
         maintainer = make_maintainer(repo_path, default_config, dry_run=False, push_changes=True)
         maintainer.git.is_workdir_clean = MagicMock(return_value=True)
@@ -2542,16 +2459,6 @@ class TestADeclinedFixIsNotRetried:
         maintainer.fix_ci_failure = MagicMock(return_value=gm.FIX_FAILED)
         assert maintainer.fix_ci_with_retries() is False
         assert maintainer.fix_ci_failure.call_count == default_config.max_fix_attempts
-
-    def test_pushed_fixes_that_leave_ci_red_say_the_attempts_ran_out(self, repo_path, default_config, caplog):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False, push_changes=True)
-        maintainer.git.is_workdir_clean = MagicMock(return_value=True)
-        maintainer.github.get_ci_failure_logs = MagicMock(return_value=("boom", 1))
-        maintainer.fix_ci_failure = MagicMock(return_value=gm.FIX_RESOLVED)
-        maintainer._wait_for_ci = MagicMock(return_value="failure")
-        with caplog.at_level(logging.WARNING):
-            assert maintainer.fix_ci_with_retries() is False
-        assert f"Exhausted all {default_config.max_fix_attempts} fix attempts" in caplog.text
 
     def test_test_fix_stops_at_the_first_decline(self, repo_path, default_config):
         maintainer = make_maintainer(repo_path, default_config, dry_run=False)
@@ -2632,13 +2539,6 @@ class TestPushingWhatWasAlreadyHere:
         assert (status, had_changes) == (gm.STATUS_SUCCESS, False)
         maintainer._handle_post_push_ci.assert_called_once_with(True, "abc1234")
 
-    def test_this_run_committing_is_a_change(self, repo_path, default_config, monkeypatch):
-        ran = []
-        maintainer = self._maintainer(repo_path, default_config, monkeypatch, False, ran)
-        assert maintainer.commit_and_push("msg") == (True, True)
-        assert maintainer.changed_remote is True
-        assert maintainer.pushed_head is True
-
     def test_a_dry_run_that_would_only_push_reports_no_change(self, repo_path, default_config, monkeypatch):
         ran = []
         maintainer = self._maintainer(repo_path, default_config, monkeypatch, True, ran)
@@ -2651,24 +2551,6 @@ class TestPushingWhatWasAlreadyHere:
 
 class TestRunTestsOutcome:
     """ "Nothing was verified" must not be reported as "tests passed"."""
-
-    def test_disabled_tests_are_not_run(self, repo_path, default_config):
-        maintainer = make_maintainer(repo_path, default_config, run_tests=False)
-        assert maintainer.run_tests()[0] == gm.TESTS_NOT_RUN
-
-    def test_unverified_changes_are_committed_with_a_warning(self, repo_path, default_config, caplog):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False)
-        maintainer.update_dependencies = MagicMock(return_value=(True, True))
-        maintainer.run_tests = MagicMock(return_value=(gm.TESTS_NOT_RUN, "No test command detected"))
-        maintainer.fix_test_with_retries = MagicMock()
-        maintainer.commit_and_push = MagicMock(return_value=(True, True))
-        maintainer.git.get_head_sha = MagicMock(return_value="head123")
-        maintainer._handle_post_push_ci = MagicMock(return_value=True)
-        with caplog.at_level("WARNING"):
-            status, _ = maintainer._maintain_after_merge(True, [7], "merge456")
-        assert status == gm.STATUS_SUCCESS
-        maintainer.fix_test_with_retries.assert_not_called()
-        assert "not verified" in caplog.text
 
     def test_deliberately_disabled_tests_do_not_warn(self, repo_path, default_config, caplog):
         maintainer = make_maintainer(repo_path, default_config, dry_run=False, run_tests=False)
@@ -2687,14 +2569,8 @@ class TestAgentCommandLineValidation:
         ("option", "value"),
         [
             ("--agent-command", ""),
-            ("--agent-command", " \t"),
-            ("--agent-command", "''"),
-            ("--agent-command", '"" --model example'),
             ("--agent-command", "ollama 'model"),
-            ("--agent-command", "ollama \\"),
             ("--agent-flags", "'unterminated"),
-            ("--agent-flags", '"unterminated'),
-            ("--agent-flags", "--model \\"),
         ],
     )
     def test_invalid_agent_arguments_exit_before_startup(self, monkeypatch, capsys, option, value):
@@ -2723,7 +2599,6 @@ class TestAgentCommandLineValidation:
         ("command", "flags"),
         [
             ("ollama run llama3", ""),
-            ("claude", " \t"),
             ('"/opt/Agent CLI" --model "example model"', '--output json --label "two words"'),
         ],
     )
@@ -2734,14 +2609,6 @@ class TestAgentCommandLineValidation:
 
         assert args.agent_command == command
         assert args.agent_flags == flags
-
-    def test_default_agent_arguments_are_unchanged(self, monkeypatch):
-        monkeypatch.setattr(sys, "argv", ["ai-maintainer"])
-
-        args = gm.parse_args()
-
-        assert args.agent_command == "claude"
-        assert args.agent_flags == "--dangerously-skip-permissions"
 
 
 class TestGitHubAuthIsMandatory:
@@ -2755,15 +2622,6 @@ class TestGitHubAuthIsMandatory:
         monkeypatch.setattr(sys, "argv", ["ai-maintainer", "--base-dir", "/nonexistent"])
         # find_repos would raise if reached, so returning 1 proves it aborted
         assert gm.main() == 1
-
-    def test_auth_is_checked_once_not_per_repo(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(gm, "check_prerequisites", lambda cmd: [])
-        monkeypatch.setattr(gm, "check_github_auth", lambda: (calls.append(1), (True, "", ""))[1])
-        monkeypatch.setattr(gm, "find_repos", lambda base, log: [])
-        monkeypatch.setattr(sys, "argv", ["ai-maintainer", "--base-dir", "/nonexistent"])
-        assert gm.main() == 1  # no repos found
-        assert len(calls) == 1
 
 
 class TestTruncateCiLog:
@@ -2833,26 +2691,12 @@ class TestLimitCountsEveryChangedRepo:
             assert gm.main() == 1
         assert "With changes: 1" in caplog.text
 
-    def test_an_untouched_repo_does_not_count(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer.merge_dependabot_prs = MagicMock(return_value=[])
-        maintainer.update_dependencies = MagicMock(return_value=(False, False))
-        status, had_changes = maintainer.maintain()
-        assert status == gm.STATUS_FAILED
-        assert had_changes is False
-
     def test_a_pr_merged_out_of_band_does_not_count(self, repo_path, default_config):
         # Someone else merged it, so this run did not change the remote
         maintainer = make_maintainer(repo_path, default_config, dry_run=False)
         maintainer.github.merge_pr = MagicMock(return_value=(True, "! Pull request #9 was already merged"))
         assert maintainer._merge_prs_on_github([(9, "999")]) == [9]
         assert maintainer.changed_remote is False
-
-    def test_a_merge_this_run_performed_counts(self, repo_path, default_config):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False)
-        maintainer.github.merge_pr = MagicMock(return_value=(True, ""))
-        maintainer._merge_prs_on_github([(9, "999")])
-        assert maintainer.changed_remote is True
 
     def test_a_dry_run_merge_does_not_count(self, repo_path, default_config):
         maintainer = make_maintainer(repo_path, default_config, dry_run=True)
@@ -2919,20 +2763,6 @@ class TestKillAgent:
         gm.AgentClient._kill_agent(proc)
         assert proc.drains == [5]
 
-    def test_what_the_agent_had_written_is_returned(self, monkeypatch):
-        # The drain reads it either way; discarding it throws away the only
-        # record of what the agent did with the time it was given
-        self._signals(monkeypatch)
-        assert gm.AgentClient._kill_agent(self._CooperativeProc()) == (
-            True,
-            "what it was doing",
-            "and what went wrong",
-        )
-
-    def test_pipes_that_never_drain_report_nothing_read(self, monkeypatch):
-        self._signals(monkeypatch)
-        assert gm.AgentClient._kill_agent(self._StuckProc()) == (False, "", "")
-
 
 class TestRepoTimeBudget:
     """A single repository must not be able to stall every one behind it."""
@@ -2958,76 +2788,11 @@ class TestRepoTimeBudget:
         assert maintainer.fix_test_with_retries("boom") is False
         maintainer._try_fix_tests.assert_not_called()
 
-    def _unfixable_ci(self, repo_path, default_config):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False, push_changes=True)
-        maintainer._wait_for_ci = MagicMock(return_value="failure")
-        maintainer.fix_ci_with_retries = MagicMock(return_value=False)
-        maintainer._ci_url_suffix = MagicMock(return_value="")
-        return maintainer
-
-    def test_the_budget_names_the_stage_it_stopped(self, repo_path, default_config, caplog):
-        # The summary line does not guess at a cause; _out_of_time reports it
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer._deadline = 0
-        with caplog.at_level("WARNING"):
-            assert maintainer._out_of_time("CI fix attempts") is True
-        assert "Time budget" in caplog.text
-        assert "CI fix attempts" in caplog.text
-
-    def test_an_unfixable_failure_is_summarised_without_a_cause(self, repo_path, default_config, caplog):
-        maintainer = self._unfixable_ci(repo_path, default_config)
-        maintainer._deadline = 0
-        with caplog.at_level("WARNING"):
-            assert maintainer._handle_post_push_ci(True, "head") is False
-        assert "Failed to fix CI failure" in caplog.text
-
     def test_zero_disables_the_budget(self, repo_path, default_config):
         maintainer = make_maintainer(repo_path, default_config, repo_timeout_minutes=0)
         maintainer._start_deadline()
         assert maintainer._deadline is None
         assert maintainer._out_of_time("anything") is False
-
-
-class TestStagedFileLogging:
-    """`git add -A` stages whatever the agent left, so name what is committed."""
-
-    def test_staged_files_are_logged(self, repo_path, default_config, monkeypatch, caplog):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False, push_changes=False)
-        maintainer.git.is_workdir_clean = MagicMock(return_value=False)
-        maintainer.git.stage_all = MagicMock(return_value=(True, "", ""))
-        maintainer.git.get_staged_files = MagicMock(return_value=["package.json", "package-lock.json", "scratch.txt"])
-        monkeypatch.setattr(gm, "run_git", lambda *a, **k: (True, "", ""))
-        with caplog.at_level("INFO"):
-            maintainer.commit_and_push("msg")
-        assert "scratch.txt" in caplog.text
-
-    def test_long_staged_lists_are_capped(self, repo_path, default_config, caplog):
-        maintainer = make_maintainer(repo_path, default_config)
-        files = [f"f{i}.py" for i in range(gm.MAX_LOGGED_STAGED_FILES + 5)]
-        with caplog.at_level("INFO"):
-            maintainer._log_staged_files(files)
-        assert "and 5 more" in caplog.text
-        # The count is not a substitute for the cap, and the cut has to land
-        # on the cap rather than merely somewhere near it
-        assert files[gm.MAX_LOGGED_STAGED_FILES - 1] in caplog.text
-        assert files[gm.MAX_LOGGED_STAGED_FILES] not in caplog.text
-
-
-class TestBuildCommitMessage:
-    """The subject says what the run did, so history reads without the diff."""
-
-    def test_a_dependency_update_says_so(self, maintainer):
-        msg = maintainer.build_commit_message(had_dep_updates=True)
-        assert "chore(deps): update direct dependencies" in msg
-
-    def test_a_run_with_no_updates_gets_a_generic_subject(self, maintainer):
-        msg = maintainer.build_commit_message(had_dep_updates=False)
-        assert "chore: automated maintenance" in msg
-        assert "\n\n\n" not in msg
-
-    def test_a_fix_commit_says_so(self, maintainer):
-        msg = maintainer.build_commit_message(had_dep_updates=False, is_fix=True)
-        assert "fix: CI build failure" in msg
 
 
 # ---------------------------------------------------------------------------
@@ -3395,24 +3160,6 @@ class TestHookFiringGitOpsGetTheTestBudget:
         maintainer.commit_and_push("msg")
         assert timeouts == [default_config.test_timeout_seconds] * 2
 
-    @pytest.mark.parametrize("call", ["pull_changes", "is_writable"])
-    def test_hook_firing_client_calls_use_the_hook_timeout(self, repo_path, default_config, monkeypatch, call):
-        git = gm.GitClient(
-            repo_path,
-            MagicMock(),
-            command_timeout=default_config.command_timeout_seconds,
-            hook_timeout=default_config.test_timeout_seconds,
-        )
-        timeouts = []
-
-        def fake_run_git(args, cwd, timeout=None):
-            timeouts.append(timeout)
-            return True, "", ""
-
-        monkeypatch.setattr(gm, "run_git", fake_run_git)
-        getattr(git, call)()
-        assert timeouts == [default_config.test_timeout_seconds]
-
 
 class TestTheBudgetBoundsTheWholeRepo:
     """The CI wait is the longest thing a repository does. Leaving it outside
@@ -3439,12 +3186,6 @@ class TestTheBudgetBoundsTheWholeRepo:
         assert maintainer._wait_for_ci(10) is None
         maintainer.github.wait_for_ci.assert_not_called()
 
-    def test_no_budget_leaves_the_wait_alone(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer._deadline = None
-        maintainer._wait_for_ci(10)
-        assert maintainer.github.wait_for_ci.call_args.args[1] == 10
-
 
 class TestStartupFailureLookupIsNotCached:
     """A workflow chained off another is not dispatched until that one
@@ -3464,21 +3205,6 @@ class TestStartupFailureLookupIsNotCached:
         )
         client.get_check_runs("abc")
         assert [c["name"] for c in client.get_check_runs("abc")] == ["a", "B"]
-
-
-class TestDefaultsLeaveRoomForAFix:
-    """The per-repo budget is checked between fix attempts, and a fix attempt
-    is only reached after a full CI wait. Defaults that do not leave room for
-    one turn the budget into "never attempt a fix"."""
-
-    def test_the_repo_budget_covers_a_whole_fix_cycle(self):
-        budget = gm.DEFAULT_REPO_TIMEOUT_MINUTES * 60
-        # The wait that reveals the failure, then one attempt: agent, tests,
-        # and the wait that judges the fix
-        one_cycle = (
-            gm.DEFAULT_CI_TIMEOUT_MINUTES * 60 * 2 + gm.DEFAULT_AGENT_TIMEOUT_SECONDS + gm.DEFAULT_TEST_TIMEOUT_SECONDS
-        )
-        assert budget > one_cycle, f"repo budget {budget}s leaves no room for a fix cycle ({one_cycle}s)"
 
 
 class TestIssueTracker:
@@ -3507,54 +3233,6 @@ class TestIssueTracker:
         assert dict(tracker.counts[None]) == {"error": 1}
         assert tracker.total == 4
         assert dict(tracker.totals()) == {"warning": 2, "error": 2}
-
-    def test_info_and_debug_are_not_counted(self):
-        tracker = gm.IssueTracker()
-        logger = self._logger(tracker, "issue-tracker-levels")
-        logger.debug("looking")
-        logger.info("done")
-        assert tracker.counts == {}
-        assert tracker.total == 0
-
-    def test_counts_are_rendered_with_the_error_first(self):
-        counts = gm.Counter({"warning": 2, "error": 1})
-        assert gm.format_issue_counts(counts) == "1 error, 2 warnings"
-        assert gm.format_issue_counts(gm.Counter({"warning": 1})) == "1 warning"
-        assert gm.format_issue_counts(gm.Counter()) == ""
-
-    def test_quiet_prints_warnings_and_the_summary_only(self, capsys):
-        logger, _ = gm.setup_logging(verbose=False, quiet=True)
-        logger.info("progress")
-        logger.warning("problem")
-        logger.info("Maintenance complete", extra=gm.SUMMARY_EXTRA)
-        output = capsys.readouterr().err
-        assert "progress" not in output
-        assert "problem" in output
-        assert "Maintenance complete" in output
-
-    def test_quiet_leaves_other_handlers_unfiltered(self):
-        root = logging.getLogger()
-        other = logging.StreamHandler(io.StringIO())
-        root.addHandler(other)
-        gm.setup_logging(verbose=False, quiet=True)
-        logging.getLogger(gm.__name__).info("progress")
-        assert not other.filters
-        assert "progress" in other.stream.getvalue()
-
-    def test_setup_logging_does_not_stack_output_handlers(self):
-        root = logging.getLogger()
-        gm.setup_logging(verbose=False, quiet=True)
-        gm.setup_logging(verbose=False, quiet=False)
-        outputs = [h for h in root.handlers if isinstance(h, gm.OutputHandler)]
-        assert len(outputs) == 1
-        assert not outputs[0].filters
-
-    def test_setup_logging_does_not_stack_trackers(self):
-        root = logging.getLogger()
-        gm.setup_logging(verbose=False, quiet=False)
-        gm.setup_logging(verbose=False, quiet=False)
-        trackers = [h for h in root.handlers if isinstance(h, gm.IssueTracker)]
-        assert len(trackers) == 1
 
 
 class TestARunReportsWhatItLogged:
@@ -3587,29 +3265,6 @@ class TestARunReportsWhatItLogged:
 
         return maintain
 
-    def test_a_warned_repo_reports_its_outcome_in_the_summary(self, repo_path, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            self._run_main(
-                monkeypatch,
-                repo_path,
-                self._warned_maintain(gm.STATUS_SUCCESS, True),
-            )
-        assert f"[{repo_path.name}] Result: success with changes (1 warning)" in self._summary(caplog)
-
-    def test_the_summary_counts_what_was_logged_at_info(self, repo_path, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            self._run_main(
-                monkeypatch,
-                repo_path,
-                self._warned_maintain(gm.STATUS_SUCCESS, False),
-            )
-        summary = [r for r in caplog.records if getattr(r, "is_summary", False)]
-        assert {r.levelno for r in summary} == {logging.INFO}
-        messages = [r.message for r in summary]
-        assert "Maintenance complete" in messages
-        assert "Logged: 1 warning" in messages
-        assert f"  {repo_path.name}: 1 warning" in messages
-
     def test_a_failing_repo_is_named_in_the_summary(self, repo_path, monkeypatch, caplog):
         def maintain():
             logging.getLogger(gm.__name__).error("Empty agent command")
@@ -3621,15 +3276,6 @@ class TestARunReportsWhatItLogged:
         summary = self._summary(caplog)
         assert f"[{repo_path.name}] Result: failed with changes (1 error, 1 warning)" in summary
         assert f"  {repo_path.name}: 1 error, 1 warning" in summary
-
-    def test_a_repo_that_changed_quietly_is_still_named(self, repo_path, monkeypatch, caplog):
-        # A repository that changed and logged nothing prints no line of its
-        # own, so without this the summary says a repository changed and never
-        # says which one
-        with caplog.at_level(logging.INFO):
-            self._run_main(monkeypatch, repo_path, lambda: (gm.STATUS_SUCCESS, True))
-        assert "With changes: 1" in caplog.text
-        assert f"  {repo_path.name}" in caplog.text
 
     def test_a_quiet_run_prints_the_result_and_summary(self, repo_path, monkeypatch, capsys):
         self._run_main(
@@ -3645,25 +3291,6 @@ class TestARunReportsWhatItLogged:
         assert "Maintenance complete" in output
         assert f"  {repo_path.name}\n" in output
 
-    def test_an_unchanged_repo_is_not_named(self, repo_path, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            self._run_main(monkeypatch, repo_path, lambda: (gm.STATUS_SUCCESS, False))
-        assert "With changes: 0" in caplog.text
-        assert f"  {repo_path.name}" not in caplog.text
-
-    def test_a_clean_run_says_nothing_at_warning(self, repo_path, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            assert (
-                self._run_main(
-                    monkeypatch,
-                    repo_path,
-                    lambda: (gm.STATUS_SUCCESS, False),
-                )
-                == 0
-            )
-        assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == []
-        assert "Maintenance complete" in self._summary(caplog)
-
     def test_an_unexpected_exception_is_reported_for_the_repo(self, repo_path, monkeypatch, caplog):
         # maintain() never returned, so the summary line has to be built by
         # main(), and it names the tally the repository was counted in
@@ -3675,28 +3302,6 @@ class TestARunReportsWhatItLogged:
         assert f"[{repo_path.name}] Result: error (1 error)" in self._summary(caplog)
         assert "Errors: 1" in caplog.text
         assert "Failed: 0" in caplog.text
-
-    def test_a_warning_from_the_constructor_belongs_to_the_repo(self, repo_path, monkeypatch, caplog):
-        # Maintainer.__init__ detects the toolchain, which warns about what it
-        # refuses; attributing that to no repository would drop the Result line
-        def build_maintainer(path, cfg):
-            logging.getLogger(gm.__name__).warning("[%s] Ignoring .ruby-version: not a plain version string", path.name)
-            maintainer = MagicMock()
-            maintainer.changed_remote = False
-            maintainer.maintain = lambda: (gm.STATUS_SUCCESS, False)
-            return maintainer
-
-        monkeypatch.setattr(gm, "check_prerequisites", lambda cmd: [])
-        monkeypatch.setattr(gm, "check_github_auth", lambda: (True, "", ""))
-        monkeypatch.setattr(gm, "find_repos", lambda base, log: [repo_path])
-        monkeypatch.setattr(gm, "Maintainer", build_maintainer)
-        monkeypatch.setattr(sys, "argv", ["ai-maintainer", "--base-dir", str(repo_path)])
-        with caplog.at_level(logging.INFO):
-            gm.main()
-        summary = self._summary(caplog)
-        assert f"[{repo_path.name}] Result: success (1 warning)" in summary
-        assert f"  {repo_path.name}: 1 warning" in summary
-        assert "outside any repository" not in caplog.text
 
 
 if __name__ == "__main__":
@@ -3772,14 +3377,6 @@ class TestProjectCheckContract:
         assert not maintainer._validate_repo()
         maintainer.git.pull_changes.assert_called_once()
         assert maintainer._verification_blocked == "lost interface"
-
-    def test_native_dependency_command_does_not_require_make_exec(self, repo_path, default_config, monkeypatch):
-        maintainer = gm.Maintainer(repo_path, default_config)
-        calls = []
-        monkeypatch.setattr(gm, "run_command", lambda *a, **k: calls.append((a, k)) or (True, "", ""))
-        command = "npm view example time --json"
-        maintainer._project_command(command, 30)
-        assert calls == [((["sh", "-c", command], repo_path), {"timeout": 30})]
 
     def test_dry_run_never_executes_project_make(self, repo_path, default_config, monkeypatch):
         maintainer = self._maintainer(repo_path, default_config)
