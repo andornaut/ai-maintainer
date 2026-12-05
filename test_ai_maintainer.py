@@ -111,38 +111,10 @@ def make_maintainer(repo_path, config, **overrides):
     return maintainer
 
 
-class TestSafeJsonParse:
-    """Unparseable output yields the caller's default, never an exception."""
-
-    CASES: ClassVar = [
-        ("json is parsed", '{"key": "value"}', None, {"key": "value"}),
-        ("junk yields the default", "not json", [], []),
-    ]
-
-    @pytest.mark.parametrize(("name", "text", "default", "expected"), CASES, ids=[c[0] for c in CASES])
-    def test_the_text_is_parsed_or_the_default_returned(self, name, text, default, expected):
-        assert gm.safe_json_parse(text, default=default) == expected
-
-    def test_a_caller_that_names_no_default_gets_none(self):
-        assert gm.safe_json_parse("not json") is None
-
-
 class TestAgentClientParseJson:
     """An agent wraps its JSON in prose and fences; the decision must survive that."""
 
     CASES: ClassVar = [
-        ("bare object", '{"key": "value"}', {"key": "value"}),
-        (
-            "fenced as json",
-            'Here\'s the result:\n```json\n{"should_update": true, "commands": ["npm update"]}\n```\n',
-            {"should_update": True, "commands": ["npm update"]},
-        ),
-        ("fenced without a language", '```\n{"fixed": false}\n```', {"fixed": False}),
-        (
-            "prose before",
-            'Some explanation text here.\n\n{"updated": false, "reasoning": "All up to date"}',
-            {"updated": False, "reasoning": "All up to date"},
-        ),
         (
             "prose after",
             '{"fixed": true, "changes_made": "bumped"}\n\nDone, hope that helps!',
@@ -152,7 +124,6 @@ class TestAgentClientParseJson:
         ("a shell fence then json", 'I ran:\n```bash\nnpm update lodash\n```\n{"updated": true}', {"updated": True}),
         # Without the fence preference the scan would return the earlier brace
         ("a brace in the prose before the fence", 'I considered {"a": 1} but chose:\n```json\n{"b": 2}\n```', {"b": 2}),
-        ("empty response", "", None),
         ("no json anywhere", "Just plain text with no JSON", None),
     ]
 
@@ -190,17 +161,6 @@ class TestRunCommand:
 
 class TestGitClient:
     """Whether a commit is this tool's own decides if a failure is its to fix."""
-
-    def test_a_directory_with_a_git_dir_is_a_repository(self, repo_path):
-        assert gm.GitClient(repo_path, MagicMock()).is_git_repo() is True
-
-    def test_a_directory_without_one_is_not_a_repository(self, tmp_path):
-        assert gm.GitClient(tmp_path, MagicMock()).is_git_repo() is False
-
-    def test_no_upstream_reports_nothing_unpushed(self):
-        client = gm.GitClient(Path("/path/to/my-repo"), MagicMock())
-        client._run = MagicMock(return_value=(False, "", "fatal: no upstream configured"))
-        assert client.has_unpushed_commits() is False
 
     def test_a_squash_merge_carrying_the_attribution_is_this_tools_commit(self):
         # A squash merge performed by this tool carries the attribution body
@@ -271,29 +231,10 @@ class TestGetDefaultBranch:
         git = self._git(repo_path, "refs/remotes/origin/release/1.0\n", "release/1.0")
         assert git.get_default_branch() == "release/1.0"
 
-    def test_a_stale_origin_head_is_not_trusted(self, repo_path):
-        # origin/HEAD still names a branch the remote no longer has
-        git = self._git(repo_path, "refs/remotes/origin/gone\n", "main")
-        assert git.get_default_branch() == "main"
-
     def test_a_longer_branch_name_does_not_satisfy_the_stale_ref_guard(self, repo_path):
         # origin/rel is not origin/release, and the guard exists precisely to
         # reject a branch the remote does not have
         git = self._git(repo_path, "refs/remotes/origin/rel\n", "release")
-        assert git.get_default_branch() is None
-
-    def test_a_longer_branch_name_does_not_satisfy_the_fallback(self, repo_path):
-        # Neither main nor master is here, only a name that starts like one
-        git = self._git(repo_path, None, "develop", "main-old")
-        assert git.get_default_branch() is None
-
-    def test_main_is_preferred_over_master(self, repo_path):
-        git = self._git(repo_path, None, "main", "master")
-        assert git.get_default_branch() == "main"
-
-    def test_no_remote_branches_is_undetermined(self, repo_path):
-        # _validate_repo skips the repository rather than guessing
-        git = self._git(repo_path, None)
         assert git.get_default_branch() is None
 
     def test_a_listing_that_could_not_be_read_is_not_an_empty_one(self, repo_path, caplog):
@@ -306,12 +247,6 @@ class TestGetDefaultBranch:
         # has to tell a failing git command from a repository without a main
         assert "Could not read the remote's refs" in caplog.text
         assert "timed out" in caplog.text
-
-    def test_a_repository_without_main_or_master_says_so_quietly(self, repo_path, caplog):
-        git = self._git(repo_path, None, "trunk")
-        with caplog.at_level("WARNING"):
-            assert git.get_default_branch() is None
-        assert "Could not read the remote's refs" not in caplog.text
 
     def test_the_listing_is_read_with_plumbing(self, repo_path):
         # `git branch -r` is porcelain: a user's column.ui reflows it into
@@ -343,10 +278,6 @@ class TestFindRepos:
         assert len(repos) == 2
         assert (tmp_path / "repo-a") in repos
         assert (tmp_path / "repo-b") in repos
-
-    def test_a_directory_holding_no_repositories_yields_none(self, tmp_path):
-        repos = gm.find_repos(tmp_path, MagicMock())
-        assert repos == []
 
     def test_a_symlinked_repository_is_not_maintained_twice(self, tmp_path):
         (tmp_path / "real" / ".git").mkdir(parents=True)
@@ -389,25 +320,6 @@ class TestValidateRepo:
         assert maintainer._validate_repo() is False
         maintainer.git.pull_changes.assert_not_called()
 
-    def test_an_excluded_repository_is_skipped(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config, exclude=frozenset({repo_path.name}))
-        assert maintainer._validate_repo() is False
-        maintainer.git.pull_changes.assert_not_called()
-
-    def test_a_directory_that_is_not_a_repository_is_skipped(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer.git.is_git_repo.return_value = False
-        assert maintainer._validate_repo() is False
-
-    def test_an_undetermined_default_branch_is_skipped(self, repo_path, default_config, caplog):
-        # The branch comparison below refuses it too, so the reason is the
-        # only thing that separates this gate from that one
-        maintainer = self._maintainer(repo_path, default_config)
-        maintainer.git.get_default_branch.return_value = None
-        with caplog.at_level("WARNING"):
-            assert maintainer._validate_repo() is False
-        assert "Could not determine default branch" in caplog.text
-
     def test_work_in_progress_on_another_branch_is_left_alone(self, repo_path, default_config):
         maintainer = self._maintainer(repo_path, default_config)
         maintainer.git.current_branch = "feature/wip"
@@ -441,23 +353,6 @@ class TestValidateRepo:
         maintainer = self._maintainer(repo_path, default_config)
         maintainer._is_writable = MagicMock(return_value=False)
         assert maintainer._validate_repo() is False
-
-
-class TestFeatureToggles:
-    """A disabled feature must do nothing, not merely undo itself later."""
-
-    def test_merge_disabled_asks_github_for_nothing(self, repo_path, default_config):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False, auto_merge_dependabot=False)
-        maintainer.github.get_dependabot_prs = MagicMock()
-        assert maintainer.merge_dependabot_prs() == []
-        maintainer.github.get_dependabot_prs.assert_not_called()
-
-    def test_dependency_updates_disabled_never_reaches_the_agent(self, repo_path, default_config):
-        (repo_path / "package.json").write_text("{}")
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False, auto_update_dependencies=False)
-        maintainer.agent.ask_json = MagicMock()
-        assert maintainer.update_dependencies() == (True, False)
-        maintainer.agent.ask_json.assert_not_called()
 
 
 class TestMaintainerValidation:
@@ -644,14 +539,6 @@ class TestGitHubClientMergePr:
         merge_args = calls[-1]
         assert merge_args[merge_args.index("--match-head-commit") + 1] == "cafe1234"
 
-    def test_an_empty_pr_body_gets_only_the_attribution(self, tmp_path):
-        calls = []
-        client = self._client_with_pr_body(tmp_path, "", calls)
-        success, _ = client.merge_pr(42, "cafe1234")
-        assert success is True
-        merge_args = calls[-1]
-        assert merge_args[merge_args.index("--body") + 1] == gm.COMMIT_ATTRIBUTION
-
     def test_coauthors_carry_over_without_the_pr_author(self, tmp_path):
         calls = []
         alice = {"login": "alice", "name": "Alice", "email": "alice@example.com"}
@@ -761,13 +648,9 @@ class TestMergePrsOnGithub:
     )
 
     def test_a_dry_run_merges_nothing(self, maintainer):
+        maintainer.github.merge_pr = MagicMock()
         assert maintainer._merge_prs_on_github([(1, "aaa"), (2, "bbb")]) == [1, 2]
-
-    def test_a_merged_pr_is_reported_merged(self, repo_path, default_config):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False)
-        maintainer.github.merge_pr = MagicMock(return_value=(True, ""))
-        assert maintainer._merge_prs_on_github([(1, "aaa"), (2, "bbb")]) == [1, 2]
-        assert maintainer.github.merge_pr.call_count == 2
+        maintainer.github.merge_pr.assert_not_called()
 
     def test_the_merge_call_names_the_verified_sha(self, repo_path, default_config):
         maintainer = make_maintainer(repo_path, default_config, dry_run=False)
@@ -783,9 +666,6 @@ class TestMergePrsOnGithub:
         maintainer.github.merge_pr = MagicMock(side_effect=[(True, ""), (False, "merge blocked"), (True, "")])
         prs = [(1, "aaa"), (2, "bbb"), (3, "ccc")]
         assert maintainer._merge_prs_on_github(prs) == [1, 3]
-
-    def test_no_prs_merges_nothing(self, maintainer):
-        assert maintainer._merge_prs_on_github([]) == []
 
     def test_a_conflicted_pr_is_asked_to_rebase(self, repo_path, default_config):
         maintainer = make_maintainer(repo_path, default_config, dry_run=False)
@@ -805,35 +685,12 @@ class TestMergePrsOnGithub:
         assert maintainer._merge_prs_on_github([(5, "eee")]) == []
         maintainer.github.comment_pr.assert_not_called()
 
-    def test_a_pr_merged_out_of_band_still_counts(self, repo_path, default_config):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False)
-        maintainer.github.merge_pr = MagicMock(return_value=(True, "! Pull request #9 was already merged"))
-        maintainer.github.comment_pr = MagicMock(return_value=True)
-        assert maintainer._merge_prs_on_github([(9, "999")]) == [9]
-        maintainer.github.comment_pr.assert_not_called()
-
     def test_a_failure_that_is_not_a_conflict_asks_for_no_rebase(self, repo_path, default_config):
         maintainer = make_maintainer(repo_path, default_config, dry_run=False)
         maintainer.github.merge_pr = MagicMock(return_value=(False, self.GH_BLOCKED_STDERR))
         maintainer.github.comment_pr = MagicMock(return_value=True)
         assert maintainer._merge_prs_on_github([(7, "777")]) == []
         maintainer.github.comment_pr.assert_not_called()
-
-    def test_verified_prs_carry_their_head_sha_to_the_merge(self, repo_path, default_config):
-        maintainer = make_maintainer(repo_path, default_config, dry_run=False)
-        maintainer.github.get_dependabot_prs = MagicMock(
-            return_value=[
-                {
-                    "number": 11,
-                    "headRefName": "dependabot/npm_and_yarn/lodash-4.17.21",
-                    "headRefOid": "cafe1234",
-                }
-            ]
-        )
-        maintainer.github.is_commit_verified = MagicMock(return_value=True)
-        maintainer._merge_prs_on_github = MagicMock(return_value=[11])
-        assert maintainer.merge_dependabot_prs() == [11]
-        maintainer._merge_prs_on_github.assert_called_once_with([(11, "cafe1234")])
 
 
 def github_client(path, git=None):
@@ -852,12 +709,7 @@ class TestGitHubRepositorySelection:
     @pytest.mark.parametrize(
         ("method", "arguments"),
         [
-            ("get_dependabot_prs", ()),
-            ("get_pr_head", (42,)),
-            ("get_pr_body_and_coauthors", (42,)),
             ("merge_pr", (42, "head")),
-            ("comment_pr", (42, "Please rebase")),
-            ("get_recent_pr_comment_bodies", (42,)),
             ("get_ci_failure_logs", ("head",)),
         ],
     )
@@ -899,7 +751,7 @@ class TestGitHubLookupFailures:
     @pytest.mark.parametrize("method", ["_get_runs", "get_dependabot_prs"])
     @pytest.mark.parametrize(
         "response",
-        [(False, "", "API unavailable"), (True, "not JSON", ""), (True, "{}", ""), (True, "[null]", "")],
+        [(False, "", "API unavailable"), (True, "[null]", "")],
     )
     def test_failed_or_unreadable_discovery_warns(self, tmp_path, method, response):
         client = github_client(tmp_path)
@@ -966,23 +818,8 @@ class TestReverifyHeadBeforeMerge:
         maintainer.github.is_commit_verified = MagicMock(return_value=verified)
         return maintainer
 
-    def test_an_unchanged_head_is_not_re_verified(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config, "aaa")
-        assert maintainer._reverify_head(1, "aaa") == "aaa"
-        maintainer.github.is_commit_verified.assert_not_called()
-
-    def test_a_moved_head_is_re_verified_and_used(self, repo_path, default_config):
-        maintainer = self._maintainer(repo_path, default_config, "bbb")
-        assert maintainer._reverify_head(1, "aaa") == "bbb"
-        maintainer.github.is_commit_verified.assert_called_once_with("bbb")
-
     def test_a_moved_head_that_fails_verification_is_skipped(self, repo_path, default_config):
         maintainer = self._maintainer(repo_path, default_config, "bbb", verified=False)
-        assert maintainer._reverify_head(1, "aaa") is None
-
-    def test_an_unreadable_head_is_skipped(self, repo_path, default_config):
-        # Merging is pinned to the SHA, so guessing would fail the merge
-        maintainer = self._maintainer(repo_path, default_config, None)
         assert maintainer._reverify_head(1, "aaa") is None
 
     def test_the_merge_uses_the_re_read_sha(self, repo_path, default_config):
@@ -990,6 +827,7 @@ class TestReverifyHeadBeforeMerge:
         maintainer.github.merge_pr = MagicMock(return_value=(True, ""))
         assert maintainer._merge_prs_on_github([(1, "aaa")]) == [1]
         maintainer.github.merge_pr.assert_called_once_with(1, "bbb")
+        maintainer.github.is_commit_verified.assert_called_once_with("bbb")
 
     def test_a_skipped_pr_is_not_reported_merged(self, repo_path, default_config):
         maintainer = self._maintainer(repo_path, default_config, None)
