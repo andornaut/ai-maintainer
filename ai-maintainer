@@ -10,8 +10,6 @@ Manages GitHub repositories by:
 - Committing and pushing changes
 """
 
-# Annotations are stored as strings, so the builtin generics below cost nothing
-# at import on the 3.9 the README names.
 from __future__ import annotations
 
 import argparse
