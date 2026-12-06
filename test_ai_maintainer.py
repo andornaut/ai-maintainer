@@ -291,6 +291,77 @@ class TestFindRepos:
         assert gm.find_repos(tmp_path, MagicMock()) == [tmp_path / "repo"]
 
 
+class TestReadOnlyRepositoryInventory:
+    def test_lists_active_owned_repositories_without_starting_maintenance(self, tmp_path, monkeypatch, capsys):
+        origins = {
+            "github.com/left/checkout": "git@github.com:Andornaut/Project.git",
+            "duplicate": "https://github.com/andornaut/project",
+            "github.com/right/checkout": "https://github.com/BiniamBekele/Project.git",
+            "archive": "https://github.com/andornaut/archive",
+            "fork": "https://github.com/biniambekele/fork",
+            "transfer": "https://github.com/andornaut/transfer",
+            "unrelated": "https://github.com/other/project",
+        }
+        for directory, origin in origins.items():
+            checkout = tmp_path / directory
+            checkout.mkdir(parents=True)
+            assert gm.run_git(["init", "--quiet"], checkout)[0]
+            assert gm.run_git(["remote", "add", "origin", origin], checkout)[0]
+        assert gm.find_repos(tmp_path, MagicMock()) == [
+            tmp_path / name for name in ("archive", "duplicate", "fork", "transfer", "unrelated")
+        ]
+
+        metadata = {
+            "andornaut/project": ("andornaut/Project", False, False),
+            "biniambekele/project": ("biniambekele/Project", False, False),
+            "andornaut/archive": ("andornaut/archive", True, False),
+            "biniambekele/fork": ("biniambekele/fork", False, True),
+            "andornaut/transfer": ("other/transfer", False, False),
+        }
+        seen = []
+        original = gm.run_command
+
+        def run(command, cwd, timeout=None):
+            if command[0] == "git":
+                return original(command, cwd, timeout)
+            assert command[:2] == ["gh", "api"]
+            name = command[2].removeprefix("repos/")
+            seen.append(name)
+            full_name, archived, fork = metadata[name]
+            return True, json.dumps({"full_name": full_name, "archived": archived, "fork": fork}), ""
+
+        maintain = MagicMock(side_effect=AssertionError("inventory cannot instantiate the maintainer"))
+        prerequisites = MagicMock(side_effect=AssertionError("inventory needs neither make nor an agent"))
+        monkeypatch.setattr(gm, "Maintainer", maintain)
+        monkeypatch.setattr(gm, "check_prerequisites", prerequisites)
+        monkeypatch.setattr(gm, "run_command", run)
+        monkeypatch.setattr(gm.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("git", "gh") else None)
+        monkeypatch.setattr(sys, "argv", ["ai-maintainer", "--list-repos", "--base-dir", str(tmp_path)])
+        assert gm.main() == 0
+        assert capsys.readouterr().out == "andornaut/Project\nbiniambekele/Project\n"
+        assert sorted(seen) == sorted(metadata)
+        maintain.assert_not_called()
+        prerequisites.assert_not_called()
+
+    def test_incomplete_metadata_does_not_print_a_partial_inventory(self, tmp_path, monkeypatch, capsys):
+        def run(command, cwd, timeout=None):
+            if command[0] == "git":
+                return True, f"https://github.com/andornaut/{cwd.name}.git\0", ""
+            if command[2] == "repos/andornaut/a":
+                return True, '{"full_name":"andornaut/a","archived":false,"fork":false}', ""
+            return True, '{"full_name":"andornaut/b","archived":false}', ""
+
+        for name in ("a", "b"):
+            (tmp_path / name / ".git").mkdir(parents=True)
+        monkeypatch.setattr(gm, "run_command", run)
+        monkeypatch.setattr(gm.shutil, "which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(sys, "argv", ["ai-maintainer", "--list-repos", "--base-dir", str(tmp_path)])
+        assert gm.main() == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "andornaut/b" in captured.err
+
+
 class TestValidateRepo:
     """The gate every repository passes before anything is changed. Each check
     below is the only thing standing between the agent and a repository it has

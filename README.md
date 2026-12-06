@@ -36,7 +36,8 @@ ln -s "$(pwd)/ai-maintainer" ~/.local/bin/
 ```bash
 ai-maintainer --dry-run --verbose              # preview, recommended first run
 ai-maintainer                                # repositories directly inside the current directory
-ai-maintainer --base-dir ~/src --limit 5       # elsewhere, stop after 5 changed
+ai-maintainer --base-dir ~/src/github.com/andornaut --limit 5
+ai-maintainer --list-repos --base-dir ~/src   # read-only recursive inventory
 ai-maintainer -e forked-repo -e broken-repo    # skip named repos
 ai-maintainer --agent-command "ollama run llama3" --agent-flags ""
 ```
@@ -45,6 +46,16 @@ Custom agents receive the complete prompt as their final command-line argument
 and must return a JSON object on stdout with the fields requested by the prompt.
 Use `--agent-flags ""` to clear the Claude-specific default flags, or supply flags
 supported by the custom agent.
+
+Normal maintenance checks the base directory itself if it is a Git checkout.
+Otherwise it considers its direct child checkouts and stops after five changed
+repositories when given `--limit 5`.
+
+`--list-repos` prints one qualified GitHub name per line. It scans recursively
+for `andornaut` and `biniambekele` origins and uses GitHub metadata to omit
+archived repositories and forks. It needs Git and an authenticated GitHub CLI
+with access to the selected repositories. Use qualified names or repository
+names with `--exclude` to limit the inventory.
 
 ## How it works
 
@@ -144,7 +155,8 @@ Each attempt names the run that supplied its log. This may differ from the newes
 
 | Flag | Description |
 | --- | --- |
-| `-d`, `--base-dir DIR` | Directory to scan for repositories (default: current directory) |
+| `-d`, `--base-dir DIR` | Checkout or directory of checkouts (default: current directory) |
+| `--list-repos` | Print the recursive, read-only inventory of active owned GitHub repositories |
 | `-n`, `--dry-run` | Preview without making changes |
 | `--limit N` | Stop after N repos have been changed, successfully or not |
 | `-e`, `--exclude REPO` | Exclude a repository by name (repeatable) |

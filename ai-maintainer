@@ -76,6 +76,10 @@ class WorkingTreeError(Exception):
     """
 
 
+class RepositoryDiscoveryError(Exception):
+    """The read-only repository inventory could not be completed."""
+
+
 # Marks a record as summary output, which QuietFilter passes at INFO so a
 # --quiet run still reports how it ended.
 SUMMARY_EXTRA = {"is_summary": True}
@@ -130,6 +134,12 @@ GITHUB_URL_PREFIX = "https://github.com/"
 GITHUB_REMOTE_RE = re.compile(
     r"^(?:https?://|git://|ssh://)?(?:[^@/]+@)?github\.com(?::\d+)?[:/]"
     r"(?P<owner>[^/]+)/(?P<name>[^/]+?)(?:\.git)?/?$"
+)
+DISCOVERY_OWNERS = ("andornaut", "biniambekele")
+DISCOVERY_ORIGIN_RE = re.compile(
+    r"(?:(?:https?://|ssh://git@|git://)github\.com/|git@github\.com:)"
+    r"([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?",
+    re.IGNORECASE | re.ASCII,
 )
 
 # Cap on the CI log text handed to the AI fix path, split between the start and
@@ -3033,6 +3043,78 @@ def find_repos(base_dir: Path, logger: logging.Logger) -> list[Path]:
     return repos
 
 
+def owned_github_origins(base_dir: Path, timeout: int) -> set[str]:
+    """Read configured origins without rewriting URLs or following Git config includes."""
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    if base_dir.is_symlink():
+        raise RepositoryDiscoveryError(f"Source directory is a symbolic link: {base_dir}")
+    origins = set()
+    for directory, subdirs, files in base_dir.walk(on_error=raise_walk_error):
+        if ".git" not in subdirs and ".git" not in files:
+            continue
+        subdirs.clear()
+        if (directory / ".git").is_symlink():
+            continue
+        success, output, error = run_git(
+            ["--git-dir=.git", "config", "--local", "--no-includes", "--null", "--get-all", "remote.origin.url"],
+            directory,
+            timeout,
+        )
+        if not success and error:
+            raise RepositoryDiscoveryError(f"Cannot read the Git origin for {directory}")
+        match = DISCOVERY_ORIGIN_RE.fullmatch(output.partition("\0")[0])
+        if match:
+            name = match[1].lower()
+            if name.partition("/")[0] in DISCOVERY_OWNERS:
+                origins.add(name)
+    return origins
+
+
+def list_owned_repositories(base_dir: Path, timeout: int, exclusions: list[str]) -> list[str]:
+    """Return unique active GitHub names after the complete read-only scan."""
+    base_dir = base_dir.expanduser()
+    excluded = {name.lower() for name in exclusions}
+
+    def included(name: str) -> bool:
+        return name not in excluded and name.partition("/")[2] not in excluded
+
+    names = {}
+    for origin in sorted(owned_github_origins(base_dir, timeout)):
+        if not included(origin):
+            continue
+        success, output, _ = run_command(
+            ["gh", "api", f"repos/{origin}", "--jq", "{full_name, archived, fork}"],
+            base_dir,
+            timeout,
+        )
+        if not success:
+            raise RepositoryDiscoveryError(f"Cannot read GitHub metadata for {origin}")
+        try:
+            metadata = json.loads(output)
+        except json.JSONDecodeError as error:
+            raise RepositoryDiscoveryError(f"Invalid GitHub metadata for {origin}") from error
+        if (
+            not isinstance(metadata, dict)
+            or not isinstance(metadata.get("full_name"), str)
+            or not isinstance(metadata.get("archived"), bool)
+            or not isinstance(metadata.get("fork"), bool)
+        ):
+            raise RepositoryDiscoveryError(f"Incomplete GitHub metadata for {origin}")
+        name = metadata["full_name"]
+        key = name.lower()
+        if (
+            not metadata["archived"]
+            and not metadata["fork"]
+            and key.partition("/")[0] in DISCOVERY_OWNERS
+            and included(key)
+        ):
+            names[key] = name
+    return sorted(names.values(), key=str.lower)
+
+
 class IssueTracker(logging.Handler):
     """Counts warning and error records so a run can summarize its own problems.
 
@@ -3167,6 +3249,9 @@ Examples:
   # Specify directory to scan
   %(prog)s --base-dir ~/src/github.com/username
 
+  # List active owned repositories recursively
+  %(prog)s --list-repos --base-dir ~/src
+
   # Dry run mode (don't push changes)
   %(prog)s --dry-run
 
@@ -3192,7 +3277,12 @@ Examples:
         "-d",
         type=Path,
         default=Path.cwd(),
-        help="Directory to scan for repositories (default: current directory)",
+        help="Checkout or directory of checkouts (default: current directory)",
+    )
+    parser.add_argument(
+        "--list-repos",
+        action="store_true",
+        help="List active, non-fork @andornaut and @biniambekele checkouts recursively and exit",
     )
 
     # AI agent configuration
@@ -3328,6 +3418,22 @@ def main():
 
     # Setup logging
     logger, issues = setup_logging(args.verbose, args.quiet)
+
+    if args.list_repos:
+        missing_tools = [tool for tool in ("git", "gh") if not shutil.which(tool)]
+        if missing_tools:
+            logger.error(f"Missing required tools: {', '.join(missing_tools)}")
+            return 1
+        try:
+            names = list_owned_repositories(args.base_dir, args.command_timeout, args.exclude)
+        except (OSError, RepositoryDiscoveryError) as error:
+            logger.error(f"Could not list repositories: {error}")
+            return 1
+        if not names:
+            logger.error("No active owned GitHub repositories found")
+            return 1
+        print("\n".join(names))
+        return 0
 
     # Check prerequisites
     missing_tools = check_prerequisites(args.agent_command)
