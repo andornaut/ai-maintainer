@@ -1,5 +1,6 @@
 # AI Maintainer
 
+[![Test](https://github.com/andornaut/ai-maintainer/actions/workflows/test.yml/badge.svg?branch=main&event=push)](https://github.com/andornaut/ai-maintainer/actions/workflows/test.yml)
 [![Release](https://github.com/andornaut/ai-maintainer/actions/workflows/release.yml/badge.svg)](https://github.com/andornaut/ai-maintainer/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/license/MIT)
 
