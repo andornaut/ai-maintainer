@@ -1,5 +1,5 @@
 ARG PYTHON_VERSION=3.12
-FROM koalaman/shellcheck:v0.11.0 AS shellcheck
+FROM koalaman/shellcheck:v0.12.0 AS shellcheck
 
 FROM node:24.24.0 AS markdown
 WORKDIR /opt/markdown
