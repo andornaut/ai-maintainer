@@ -22,6 +22,11 @@ ENV/
 .DS_Store
 Thumbs.db
 
+# Coordination Kit: local state, worker worktrees and the installed CLI
+/.*-kit/
+/.worktrees/
+/node_modules/
+
 # AI agent instructions, local only. Named here as well as in the global
 # ignore, which a session working from a fresh clone does not have.
 AGENTS.md
