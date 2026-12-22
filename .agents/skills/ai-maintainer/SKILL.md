@@ -23,18 +23,26 @@ Exclude each checkout whose default branch has diverged from its remote, because
 
 ## Run
 
-1. For a requested preview, run with `--dry-run --verbose` and stop at the report. A preview does not pull, so its CI results are for the local commit.
-2. Otherwise start with an inspection pass, which pulls each checkout and reports its CI without updating, merging, fixing or pushing:
+Use the first mode that matches the request:
 
-   ```bash
-   ai-maintainer --no-update-dependencies --no-merge-dependabot --no-push --base-dir DIR
-   ```
+- **Preview:** run with `--dry-run --verbose` and stop at the report. A preview does not pull, so its CI results are for the local commit.
+- **Inspection**, for a request to check without changing anything on GitHub. It pulls each checkout and reports its CI without updating, merging, fixing or pushing:
 
-3. Follow up on each failed check and actionable warning as below. Wait until the CLI has finished with a checkout before working in it.
+  ```bash
+  ai-maintainer --no-update-dependencies --no-merge-dependabot --no-push --base-dir DIR
+  ```
 
-Omitting those three flags lets the CLI's own agent update dependencies, merge Dependabot PRs and push without review. Do that only when the user asks for it.
+- **Full run**, the default. The CLI's own agent updates dependencies and fixes failures, and the CLI merges verified Dependabot PRs and pushes, all without review:
+
+  ```bash
+  ai-maintainer --base-dir DIR
+  ```
+
+After a full run, follow up on each failed check and actionable warning as below. Wait until the CLI has finished with a checkout before working in it. After a preview or inspection, report the findings without fixing them unless the user asks.
 
 ## Fix or ask
+
+These rules cover the session's own follow-up work, not the changes a full run makes.
 
 Follow each repository's own instructions and ownership rules, and leave uncommitted changes and diverged branches alone.
 
