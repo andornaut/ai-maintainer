@@ -1,0 +1,9 @@
+{
+  "apps": {
+    "ai-maintainer": {
+      "path": ".",
+      "short": "ai-maint"
+    }
+  },
+  "schema": 2
+}
