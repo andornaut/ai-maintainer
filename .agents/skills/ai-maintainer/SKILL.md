@@ -1,46 +1,55 @@
 ---
 name: ai-maintainer
-description: Run AI Maintainer, fix clear maintenance issues, or preview a run.
+description: Run the ai-maintainer CLI over the owned GitHub checkouts, follow up on its failures and warnings, or preview a run. Use when asked to maintain the repositories, check their CI, or fix what a maintenance run reported. Not for developing the CLI itself.
 ---
 
 # AI Maintainer
 
-Use the installed `ai-maintainer` executable, or `./ai-maintainer` from this checkout. Consult the [CLI options](../../../README.md#options) for available controls.
+Run the installed `ai-maintainer`, or `./ai-maintainer` from this checkout. The [README](../../../README.md) describes what a run does and its [options](../../../README.md#options). This skill sets the default scope and which repairs need a decision.
 
 ## Scope
 
-By default, discover GitHub checkouts under `~/src` whose `origin` owner is `andornaut` or `biniambekele`. Stop at each checkout root and deduplicate by GitHub `origin`. Use GitHub's archive and fork status to include only non-archived, non-fork repositories. Report any repository whose status cannot be verified. Use an explicitly requested scope in place of the default. Respect repository ownership restrictions and write permissions for changes.
+Use the scope the user names. Otherwise use every repository that this lists:
+
+```bash
+ai-maintainer --list-repos --base-dir ~/src
+```
+
+The listing stops at the first repository whose GitHub metadata it cannot read. Report that repository, then list again with `--exclude` for it.
+
+The listing gives GitHub names, and a run takes paths. Point `--base-dir` at one checkout, or at the directory holding them. A run over a directory covers every checkout directly inside it, including forks, so pass `--exclude NAME` for each one outside the scope. Here `NAME` is the checkout's directory name, not `OWNER/NAME`. A run always skips `ai-maintainer` itself.
+
+Exclude each checkout whose default branch has diverged from its remote, because a run uses plain `git pull`, which can create a merge commit. The CLI itself skips a checkout with uncommitted changes.
 
 ## Run
 
-The CLI accepts a checkout directly as `--base-dir`, or scans the immediate child repositories of a directory. When batching by parent, pass `--exclude` for any checkout outside the selected scope. `--limit` counts repositories changed. It does not select a target.
+1. For a requested preview, run with `--dry-run --verbose` and stop at the report. A preview does not pull, so its CI results are for the local commit.
+2. Otherwise start with an inspection pass, which pulls each checkout and reports its CI without updating, merging, fixing or pushing:
 
-Default to a live maintenance run with normal progress output. Keep an explicitly
-read-only review read-only. Apply fixes only where the operator has authorized
-writes and the repository's ownership rules allow them.
+   ```bash
+   ai-maintainer --no-update-dependencies --no-merge-dependabot --no-push --base-dir DIR
+   ```
 
-Check for local changes or a diverged default branch before running the CLI, which can pull. Skip those checkouts. Start with `--no-update-dependencies --no-merge-dependabot --no-push` so the CLI can pull and check current CI while each proposed change is reviewed before it is made. For a requested preview, pass `--dry-run --verbose`.
+3. Follow up on each failed check and actionable warning as below. Wait until the CLI has finished with a checkout before working in it.
 
-## Fix vs ask
+Omitting those three flags lets the CLI's own agent update dependencies, merge Dependabot PRs and push without review. Do that only when the user asks for it.
 
-A live run includes following up on failed checks and actionable warnings. Capture the failing phase and a short, sanitized diagnostic for each affected repository. Wait for the CLI to finish with that checkout before working on it.
+## Fix or ask
 
-**Fix without asking** when an established convention determines the repair and
-it preserves project behavior. Apply and verify these fixes before reporting results.
-For AI Maintainer, the problem must be verified and the fix must be small and reversible. Preserve interfaces, dependency versions, deployment configuration, and verification coverage.
+Follow each repository's own instructions and ownership rules, and leave uncommitted changes and diverged branches alone.
 
-- If a native Git hook lacks dependencies, use the declared runtime and existing lockfile, then retry with the hook enabled. For a temporary failure, verify that it cleared before retrying just the affected repository once.
-- Reproduce defective checks in the project's normal isolated gate. Run `make check` after a fix, publish under the project's normal rules, and verify CI on the exact published commit.
+**Fix without asking** when the problem is verified, an established convention determines the repair, and the change is small, reversible and preserves behavior, interfaces, dependency versions, deployment configuration and verification coverage.
 
-**Ask** about changes to enforcement, security settings, runtime floors, or
-dependency compatibility that requires a policy choice. Include the existing
-peer configurations and the recommended option. When running in a subagent,
-return those decisions to the caller for prompting.
+- If a Git hook lacks dependencies, install them with the declared runtime and existing lockfile, then retry with the hook enabled.
+- If a failure was temporary, verify that it cleared, then retry the affected repository once.
+- Reproduce a failing check with the project's `make check`, and run it again after the fix.
 
-Prompt for a decision when evidence is incomplete, reasonable fixes have different tradeoffs, or a change affects behavior, versions, settings, PRs, branches, or deployment. Continue independent clear fixes while waiting. Preserve ownership holds and broker restrictions. Stop retrying when a failure recurs without new evidence.
+**Ask** when evidence is incomplete, when reasonable fixes have different tradeoffs, or when a change affects behavior, versions, runtime floors, enforcement, security settings, PRs, branches or deployment. Give the options, how peer repositories are configured, and a recommendation. A subagent returns these decisions to its caller. Continue independent clear fixes while waiting.
 
-## Verify
+Stop retrying when a failure recurs without new evidence.
 
-Report skipped repositories and incomplete lookups separately from successful results. For pushed changes, verify CI against the exact commit.
+## Report
 
-Report completed repairs, checks that ran, and unresolved failures.
+- Repairs made, the checks that ran, and the CI result for each exact pushed commit.
+- Unresolved failures, with the failing phase and a short diagnostic free of secrets.
+- Skipped repositories and failed lookups, separately from successful results.
