@@ -1262,7 +1262,7 @@ class TestUpdateDependencies:
         maintainer = make_maintainer(repo_path, default_config, dry_run=False)
         maintainer.agent.ask_json = MagicMock(return_value=decision)
         maintainer.git.reset_changes = MagicMock(return_value=True)
-        maintainer._outdated_report = MagicMock(return_value=gm.OutdatedReport({}, []))
+        maintainer.dependencies.outdated_report = MagicMock(return_value=gm.OutdatedReport({}, []))
         return maintainer
 
     def test_unreported_changes_are_discarded(self, repo_path, default_config):
@@ -1302,8 +1302,8 @@ class TestParseRegistryTimestamp:
 class TestOutdatedCandidates:
     """Reading each ecosystem's report of what is out of date."""
 
-    def _maintainer(self, repo_path, default_config):
-        return make_maintainer(repo_path, default_config, dry_run=False)
+    def _client(self, repo_path, default_config):
+        return make_maintainer(repo_path, default_config, dry_run=False).dependencies
 
     def test_bundler_lines_are_read(self, repo_path, default_config):
         report = (
@@ -1313,7 +1313,7 @@ class TestOutdatedCandidates:
             "parallel (newest 2.1.0, installed 1.28.0)\n"
             "rubocop-sorbet (newest 0.15.0, installed 0.14.0, requested ~> 0.14.0, in cooldown for 5 more days)\n"
         )
-        assert self._maintainer(repo_path, default_config)._outdated_candidates("Gemfile", report) == [
+        assert self._client(repo_path, default_config)._outdated_candidates("Gemfile", report) == [
             ("parallel", "1.28.0", "2.1.0"),
             ("rubocop-sorbet", "0.14.0", "0.15.0"),
         ]
@@ -1321,24 +1321,24 @@ class TestOutdatedCandidates:
     def test_output_with_no_gem_line_is_unreadable(self, repo_path, default_config):
         # The command prints nothing when every gem is current, so output
         # carrying no gem line is an error rather than an empty list
-        maintainer = self._maintainer(repo_path, default_config)
-        assert maintainer._outdated_candidates("Gemfile", "Could not locate Gemfile") is None
+        client = self._client(repo_path, default_config)
+        assert client._outdated_candidates("Gemfile", "Could not locate Gemfile") is None
 
     def test_npm_reports_a_list_where_a_package_sits_in_two_places(self, repo_path, default_config):
         report = json.dumps({"eslint": [{"current": "1.0.0", "latest": "2.0.0"}, {"current": "1.0.0"}]})
-        assert self._maintainer(repo_path, default_config)._outdated_candidates("package.json", report) == [
+        assert self._client(repo_path, default_config)._outdated_candidates("package.json", report) == [
             ("eslint", "1.0.0", "2.0.0")
         ]
 
     def test_a_package_npm_has_not_installed_is_still_a_candidate(self, repo_path, default_config):
         report = json.dumps({"eslint": {"latest": "2.0.0"}})
-        assert self._maintainer(repo_path, default_config)._outdated_candidates("package.json", report) == [
+        assert self._client(repo_path, default_config)._outdated_candidates("package.json", report) == [
             ("eslint", "missing", "2.0.0")
         ]
 
     def test_npm_naming_nothing_is_not_an_unreadable_report(self, repo_path, default_config):
         # `{}` is npm saying every package is current, which is an answer
-        assert self._maintainer(repo_path, default_config)._outdated_candidates("package.json", "{}") == []
+        assert self._client(repo_path, default_config)._outdated_candidates("package.json", "{}") == []
 
 
 class TestReleaseDate:
@@ -1354,7 +1354,7 @@ class TestReleaseDate:
             yield io.BytesIO(b'{"created_at": "2026-08-15T05:37:37.034Z"}')
 
         monkeypatch.setattr(gm.urllib.request, "urlopen", urlopen)
-        assert maintainer._release_date("Gemfile", "sorbet", "0.6.13427") == datetime(
+        assert maintainer.dependencies._release_date("Gemfile", "sorbet", "0.6.13427") == datetime(
             2026, 8, 15, 5, 37, 37, 34000, tzinfo=UTC
         )
         assert asked == ["https://rubygems.org/api/v2/rubygems/sorbet/versions/0.6.13427.json"]
@@ -1369,7 +1369,7 @@ class TestReleaseDate:
             yield io.BytesIO(b"{}")
 
         monkeypatch.setattr(gm.urllib.request, "urlopen", urlopen)
-        maintainer._release_date("Gemfile", "../../evil", "1.0")
+        maintainer.dependencies._release_date("Gemfile", "../../evil", "1.0")
         assert asked == ["https://rubygems.org/api/v2/rubygems/..%2F..%2Fevil/versions/1.0.json"]
 
     def test_a_registry_that_cannot_be_reached_gives_no_date(self, repo_path, default_config, monkeypatch):
@@ -1379,7 +1379,7 @@ class TestReleaseDate:
             raise OSError("no route to host")
 
         monkeypatch.setattr(gm.urllib.request, "urlopen", urlopen)
-        assert maintainer._release_date("Gemfile", "sorbet", "0.6.13427") is None
+        assert maintainer.dependencies._release_date("Gemfile", "sorbet", "0.6.13427") is None
 
     def test_npm_is_asked_through_the_project_exec_interface(self, repo_path, default_config, monkeypatch):
         (repo_path / ".nvmrc").write_text("v24.19.0\n")
@@ -1391,9 +1391,9 @@ class TestReleaseDate:
             return (True, json.dumps({"19.2.8": "2026-07-21T15:41:28.716Z"}), "")
 
         monkeypatch.setattr(
-            gm.Maintainer, "_project_command", lambda self, cmd, timeout: run(cmd, self.repo_path, timeout)
+            gm.DependencyClient, "_project_command", lambda self, cmd, timeout: run(cmd, self.repo_path, timeout)
         )
-        assert maintainer._release_date("package.json", "react", "19.2.8") == datetime(
+        assert maintainer.dependencies._release_date("package.json", "react", "19.2.8") == datetime(
             2026, 7, 21, 15, 41, 28, 716000, tzinfo=UTC
         )
         assert calls == ["npm view react time --json"]
@@ -1407,15 +1407,15 @@ class TestReleaseDate:
             return (True, "{}", "")
 
         monkeypatch.setattr(
-            gm.Maintainer, "_project_command", lambda self, cmd, timeout: run(cmd, self.repo_path, timeout)
+            gm.DependencyClient, "_project_command", lambda self, cmd, timeout: run(cmd, self.repo_path, timeout)
         )
-        maintainer._release_date("package.json", "@eslint/js; rm -rf /", "10.0.1")
+        maintainer.dependencies._release_date("package.json", "@eslint/js; rm -rf /", "10.0.1")
         assert calls == ["npm view '@eslint/js; rm -rf /' time --json"]
 
     def test_a_failed_lookup_has_no_date(self, repo_path, default_config, monkeypatch):
         maintainer = make_maintainer(repo_path, default_config, dry_run=False)
-        monkeypatch.setattr(gm.Maintainer, "_project_command", lambda self, cmd, timeout: (False, "", "E404"))
-        assert maintainer._release_date("package.json", "react", "19.2.8") is None
+        monkeypatch.setattr(gm.DependencyClient, "_project_command", lambda self, cmd, timeout: (False, "", "E404"))
+        assert maintainer.dependencies._release_date("package.json", "react", "19.2.8") is None
 
 
 PYPI_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1465,38 +1465,38 @@ class TestPypiReleases:
 
     def test_a_project_name_cannot_reach_another_url(self, repo_path, default_config, monkeypatch):
         maintainer, fetched = self._maintainer(repo_path, default_config, monkeypatch)
-        maintainer._pypi_releases("../../evil")
+        maintainer.dependencies._pypi_releases("../../evil")
         assert fetched == ["https://pypi.org/rss/project/..%2F..%2Fevil/releases.xml"]
 
     def test_a_project_with_no_releases_says_nothing(self, repo_path, default_config, monkeypatch):
         # Not the same as answering that its pin is current
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch, payload=b"<rss></rss>")
-        assert maintainer._pypi_releases("ruff") is None
+        assert maintainer.dependencies._pypi_releases("ruff") is None
 
     def test_a_prerelease_is_not_offered(self, repo_path, default_config, monkeypatch):
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch)
         (repo_path / "requirements.txt").write_text("ruff==0.16.3\n")
-        assert maintainer._pypi_outdated("requirements.txt") == [("ruff", "0.16.3", "0.16.4")]
+        assert maintainer.dependencies._pypi_outdated("requirements.txt") == [("ruff", "0.16.3", "0.16.4")]
 
     def test_a_file_with_no_pins_is_not_an_answer(self, repo_path, default_config, monkeypatch):
         maintainer, fetched = self._maintainer(repo_path, default_config, monkeypatch)
         (repo_path / "requirements.txt").write_text("# nothing pinned here\n-r base.txt\n")
-        assert maintainer._pypi_outdated("requirements.txt") is None
+        assert maintainer.dependencies._pypi_outdated("requirements.txt") is None
         assert fetched == []
 
     def test_pypi_answering_for_no_pin_is_not_an_answer(self, repo_path, default_config, monkeypatch):
         # Every lookup failing is ignorance, not a file whose pins are current
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch, error=OSError("no route"))
         (repo_path / "requirements.txt").write_text("ruff==0.16.3\n")
-        assert maintainer._pypi_outdated("requirements.txt") is None
+        assert maintainer.dependencies._pypi_outdated("requirements.txt") is None
 
     def test_the_report_names_the_requirements_file(self, repo_path, default_config, monkeypatch):
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch)
         (repo_path / "requirements-dev.txt").write_text("ruff==0.16.3\n")
         # Dated against the clock rather than by the feed's fixed date, which
         # the 30 day limit would otherwise pass once the suite is old enough
-        maintainer._release_date = MagicMock(return_value=datetime.now(UTC) - timedelta(days=3))
-        report = maintainer._outdated_report(["requirements-dev.txt"])
+        maintainer.dependencies._release_date = MagicMock(return_value=datetime.now(UTC) - timedelta(days=3))
+        report = maintainer.dependencies.outdated_report(["requirements-dev.txt"])
         assert report.answered == ["requirements-dev.txt"]
         # 0.16.4 is three days old against a 30 day limit, so nothing is offered
         assert report.updates == {}
@@ -1513,12 +1513,12 @@ class TestOutdatedReport:
             return result
 
         monkeypatch.setattr(
-            gm.Maintainer, "_project_command", lambda self, cmd, timeout: run(cmd, self.repo_path, timeout)
+            gm.DependencyClient, "_project_command", lambda self, cmd, timeout: run(cmd, self.repo_path, timeout)
         )
         maintainer = make_maintainer(repo_path, default_config, dry_run=False)
         # Dating is covered by TestReleaseDate; these cover what is done with
         # the answer, so no lookup leaves the machine
-        maintainer._release_date = MagicMock(return_value=released)
+        maintainer.dependencies._release_date = MagicMock(return_value=released)
         return maintainer, calls
 
     def test_output_is_read_despite_a_non_zero_exit(self, repo_path, default_config, monkeypatch):
@@ -1526,7 +1526,7 @@ class TestOutdatedReport:
         # they have something to report
         report = json.dumps({"eslint": {"current": "9.39.5", "latest": "10.9.0"}})
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch, (False, report, ""))
-        assert maintainer._outdated_report(["package.json"]).updates == {
+        assert maintainer.dependencies.outdated_report(["package.json"]).updates == {
             "npm outdated --json": "eslint: 9.39.5 -> 10.9.0 (released 2020-01-01)"
         }
 
@@ -1536,7 +1536,7 @@ class TestOutdatedReport:
         report = json.dumps({"eslint": {"current": "9.39.5", "latest": "10.9.0"}})
         recent = datetime.now(UTC) - timedelta(days=8)
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch, (False, report, ""), released=recent)
-        report = maintainer._outdated_report(["package.json"])
+        report = maintainer.dependencies.outdated_report(["package.json"])
         assert report.updates == {}
         # Held back is not unasked: an ecosystem whose candidates were all too
         # new must not be handed to the agent to rediscover, which would give
@@ -1548,7 +1548,7 @@ class TestOutdatedReport:
         # new; dropping it would hide an update behind a lookup that failed
         report = json.dumps({"eslint": {"current": "9.39.5", "latest": "10.9.0"}})
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch, (False, report, ""), released=None)
-        assert maintainer._outdated_report(["package.json"]).updates == {
+        assert maintainer.dependencies.outdated_report(["package.json"]).updates == {
             "npm outdated --json": "eslint: 9.39.5 -> 10.9.0 (release date unknown)"
         }
 
@@ -1556,7 +1556,7 @@ class TestOutdatedReport:
         maintainer, _ = self._maintainer(
             repo_path, default_config, monkeypatch, (False, "", "could not reach registry")
         )
-        report = maintainer._outdated_report(["package.json"])
+        report = maintainer.dependencies.outdated_report(["package.json"])
         assert report.updates == {"npm outdated --json": "could not reach registry"}
         assert report.answered == []
 
@@ -1564,7 +1564,7 @@ class TestOutdatedReport:
         # `bundle outdated --parseable` prints nothing when every gem is
         # current, which is an answer rather than a silence
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch, (True, "  ", ""))
-        report = maintainer._outdated_report(["package.json"])
+        report = maintainer.dependencies.outdated_report(["package.json"])
         assert report.updates == {}
         assert report.answered == ["package.json"]
 
@@ -1575,8 +1575,8 @@ class TestOutdatedReport:
         entry = "pkg{}: 1.0.0 -> 2.0.0 (released 2026-01-01)"
         report = "\n".join(entry.format(i) for i in range(200))
         maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch, (False, report, ""))
-        maintainer._outdated_candidates = MagicMock(return_value=None)
-        cut = maintainer._outdated_report(["package.json"]).updates["npm outdated --json"]
+        maintainer.dependencies._outdated_candidates = MagicMock(return_value=None)
+        cut = maintainer.dependencies.outdated_report(["package.json"]).updates["npm outdated --json"]
         lines = cut.splitlines()
         assert all(line.endswith("(released 2026-01-01)") for line in lines[:-1])
         assert lines[-1] == f"... ({200 - len(lines) + 1} more, not shown; this list is incomplete)"
@@ -1602,7 +1602,7 @@ class TestMinimumAgeInThePrompt:
         for dep_file in dep_files:
             (repo_path / dep_file).write_text("{}")
         maintainer = make_maintainer(repo_path, default_config, dry_run=False, dependency_min_age_days=minimum_age)
-        maintainer._outdated_report = MagicMock(return_value=gm.OutdatedReport(updates, list(answered)))
+        maintainer.dependencies.outdated_report = MagicMock(return_value=gm.OutdatedReport(updates, list(answered)))
         maintainer.agent.ask_json = MagicMock(return_value={"updated": False, "reasoning": "none"})
         maintainer.git.is_workdir_clean = MagicMock(return_value=True)
         maintainer.update_dependencies()
@@ -2153,7 +2153,7 @@ class TestAgentClientAsk:
     def test_the_agent_gets_its_own_session_and_no_terminal(self, default_config, monkeypatch, tmp_path):
         # An agent that reaches the terminal can put it in raw mode, which
         # stops CTRL+C generating SIGINT; its own session is also what
-        # _kill_agent signals
+        # _stop_process_group signals
         client = gm.AgentClient(tmp_path, "test-repo", default_config, MagicMock())
         captured = self._capture(monkeypatch)
         client.ask("do something")
@@ -2605,7 +2605,7 @@ class TestLimitCountsEveryChangedRepo:
         assert maintainer.changed_remote is False
 
 
-class TestKillAgent:
+class TestStopProcessGroup:
     """The signals reach only the agent's process group, so a process that
     escaped it can hold the pipes open after the agent is dead."""
 
@@ -2639,7 +2639,7 @@ class TestKillAgent:
     def test_pipes_that_never_close_do_not_hang(self, monkeypatch):
         signals = self._signals(monkeypatch)
         proc = self._StuckProc()
-        gm.AgentClient._kill_agent(proc)
+        gm._stop_process_group(proc)
         assert signals == [gm.signal.SIGTERM, gm.signal.SIGKILL]
         # Every drain was bounded, and the child was still reaped
         assert proc.drains
@@ -2649,7 +2649,7 @@ class TestKillAgent:
     def test_a_cooperative_agent_is_not_escalated(self, monkeypatch):
         signals = self._signals(monkeypatch)
         proc = self._CooperativeProc()
-        gm.AgentClient._kill_agent(proc)
+        gm._stop_process_group(proc)
         assert signals == [gm.signal.SIGTERM]
         assert proc.waits == []
 
@@ -2659,7 +2659,7 @@ class TestKillAgent:
 
         monkeypatch.setattr(gm.os, "killpg", boom)
         proc = self._CooperativeProc()
-        gm.AgentClient._kill_agent(proc)
+        gm._stop_process_group(proc)
         assert proc.drains == [5]
 
 

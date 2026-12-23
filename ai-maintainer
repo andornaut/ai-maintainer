@@ -469,10 +469,6 @@ class AgentClient:
         self.config = config
         self.logger = logger
 
-    @staticmethod
-    def _kill_agent(proc: subprocess.Popen) -> CommandResult:
-        return _stop_process_group(proc)
-
     def ask(self, prompt: str, context: dict[str, Any] | None = None) -> str | None:
         """Ask the AI agent for a decision.
 
@@ -552,7 +548,7 @@ Respond with ONLY a JSON object. No explanations, no markdown outside the JSON.
             try:
                 stdout, stderr = proc.communicate(timeout=self.config.agent_timeout_seconds)
             except subprocess.TimeoutExpired:
-                drained, stdout, stderr = self._kill_agent(proc)
+                drained, stdout, stderr = _stop_process_group(proc)
                 self.logger.warning(f"[{self.repo_name}] Agent timed out after {self.config.agent_timeout_seconds}s")
                 if drained and (stdout.strip() or stderr.strip()):
                     tail = f"STDOUT:\n{stdout[-AGENT_OUTPUT_TAIL:]}\n\nSTDERR:\n{stderr[-AGENT_OUTPUT_TAIL:]}"
@@ -560,7 +556,7 @@ Respond with ONLY a JSON object. No explanations, no markdown outside the JSON.
                 return None
             except KeyboardInterrupt:
                 self.logger.warning(f"[{self.repo_name}] Interrupted by user")
-                self._kill_agent(proc)
+                _stop_process_group(proc)
                 raise
         except KeyboardInterrupt:
             raise
@@ -792,9 +788,13 @@ class GitClient:
         success, stdout, _ = self._run(["git", "diff", "--cached", "--name-only"])
         return stdout.strip().splitlines() if success else []
 
-    def has_staged_changes(self) -> bool:
-        """Check whether any changes are staged for commit."""
-        return bool(self.get_staged_files())
+    def commit(self, message: str) -> CommandResult:
+        """Commit the staged changes."""
+        return run_git(["commit", "-m", message], self.repo_path, timeout=self.hook_timeout)
+
+    def push(self) -> CommandResult:
+        """Push the current branch to its remote."""
+        return run_git(["push"], self.repo_path, timeout=self.hook_timeout)
 
     def pull_changes(self) -> bool:
         """Pull latest changes from remote."""
@@ -1541,6 +1541,251 @@ class GitHubClient:
         return filtered[:limit]
 
 
+class DependencyClient:
+    """Asks package managers and registries which dependency updates are on offer."""
+
+    def __init__(
+        self,
+        repo_path: Path,
+        repo_name: str,
+        config: Config,
+        logger: logging.Logger,
+    ):
+        self.repo_path = repo_path
+        self.repo_name = repo_name
+        self.config = config
+        self.logger = logger
+        # Release feeds already fetched this run, keyed by project name; see
+        # _pypi_releases. Reading one answers both what is newest and when it
+        # was published, so the second question must not fetch it again
+        self._pypi_feeds: dict[str, list[tuple[str, datetime]] | None] = {}
+
+    def _project_command(self, command: str, timeout: int) -> CommandResult:
+        """Run a dependency query using the project's native tools."""
+        return run_command(["sh", "-c", command], self.repo_path, timeout=timeout)
+
+    def _outdated_candidates(self, dep_file: str, report: str) -> list[tuple[str, str, str]] | None:
+        """Each (name, installed, newest) an ecosystem's report names.
+
+        None when the report cannot be read, which is not the same as a report
+        that names nothing: an unreadable report reaches the agent whole rather
+        than being filtered down to silence.
+        """
+        if dep_file == "Gemfile":
+            matched = [BUNDLE_OUTDATED_LINE.match(line) for line in report.splitlines()]
+            gems = [(m.group(1), m.group(3), m.group(2)) for m in matched if m]
+            # The command prints nothing when every gem is current, so output
+            # carrying no gem line is something other than a list of gems.
+            return gems or None
+        if dep_file == "package.json":
+            parsed = safe_json_parse(report)
+            if not isinstance(parsed, dict):
+                return None
+            packages = []
+            for name, reported in parsed.items():
+                # npm reports a list where one package is installed at more
+                # than one location, and a bare object otherwise.
+                entry = reported[0] if isinstance(reported, list) and reported else reported
+                if not isinstance(entry, dict) or not isinstance(entry.get("latest"), str):
+                    continue
+                installed = entry.get("current")
+                packages.append((name, installed if isinstance(installed, str) else "missing", entry["latest"]))
+            return packages
+        return None
+
+    def _release_date(self, dep_file: str, name: str, version: str) -> datetime | None:
+        """When a package's version was published, or None when it cannot be dated."""
+        if dep_file == "Gemfile":
+            return self._rubygems_release_date(name, version)
+        if dep_file == "package.json":
+            return self._npm_release_date(name, version)
+        if dep_file in REQUIREMENTS_FILES:
+            releases = self._pypi_releases(name)
+            return next((published for v, published in releases or [] if v == version), None)
+        return None
+
+    def _pypi_releases(self, name: str) -> list[tuple[str, datetime]] | None:
+        """A PyPI project's recent releases, newest first, or None when it cannot say.
+
+        Fetched once per run per project: one feed answers both what is newest
+        and when each version was published.
+        """
+        if name in self._pypi_feeds:
+            return self._pypi_feeds[name]
+        url = PYPI_RELEASES_URL.format(name=quote(name, safe=""))
+        try:
+            # The URL is an https constant whose only interpolated part is
+            # percent-encoded, so no other scheme or host is reachable here.
+            with urllib.request.urlopen(url, timeout=RELEASE_DATE_TIMEOUT_SECONDS) as response:  # noqa: S310
+                feed = response.read().decode("utf-8", "replace")
+        except OSError as error:
+            self.logger.debug(f"[{self.repo_name}] Could not read the release feed for {name}: {error}")
+            self._pypi_feeds[name] = None
+            return None
+        releases = []
+        for version, published in PYPI_RELEASE_ITEM.findall(feed):
+            # A feed entry whose date will not parse is one release lost, not
+            # a reason to discard the rest of the project's history.
+            with contextlib.suppress(TypeError, ValueError):
+                releases.append((version.strip(), parsedate_to_datetime(published)))
+        # A project the feed names no release for answers nothing, which is not
+        # an answer that its pin is current.
+        self._pypi_feeds[name] = releases or None
+        return self._pypi_feeds[name]
+
+    def _pypi_outdated(self, dep_file: str) -> list[tuple[str, str, str]] | None:
+        """Each (name, pinned, newest) a requirements file's `==` pins are behind on.
+
+        None when the file names no pin this can check, or when PyPI answered
+        for none of them. A file whose pins are all current returns an empty
+        list, which is an answer rather than a silence.
+        """
+        try:
+            text = (self.repo_path / dep_file).read_text()
+        except OSError as error:
+            self.logger.debug(f"[{self.repo_name}] Could not read {dep_file}: {error}")
+            return None
+        candidates = []
+        answered = 0
+        for name, pinned in REQUIREMENT_PIN.findall(text):
+            releases = self._pypi_releases(name)
+            if releases is None:
+                continue
+            answered += 1
+            newest = next((v for v, _ in releases if not PRERELEASE_SUFFIX.search(v)), None)
+            if newest and newest != pinned:
+                candidates.append((name, pinned, newest))
+        return candidates if answered else None
+
+    def _rubygems_release_date(self, name: str, version: str) -> datetime | None:
+        """When RubyGems published a gem version, or None when it cannot say."""
+        url = RUBYGEMS_VERSION_URL.format(name=quote(name, safe=""), version=quote(version, safe=""))
+        try:
+            # The URL is an https constant whose only interpolated parts are
+            # percent-encoded, so no other scheme or host is reachable here.
+            with urllib.request.urlopen(url, timeout=RELEASE_DATE_TIMEOUT_SECONDS) as response:  # noqa: S310
+                payload = json.load(response)
+        except (OSError, ValueError) as error:
+            self.logger.debug(f"[{self.repo_name}] Could not date {name} {version}: {error}")
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return parse_registry_timestamp(payload.get("created_at"))
+
+    def _npm_release_date(self, name: str, version: str) -> datetime | None:
+        """When npm published a package version, or None when it cannot say."""
+        command = NPM_RELEASE_DATES_COMMAND.format(name=shlex.quote(name))
+        success, stdout, _ = self._project_command(
+            command,
+            timeout=RELEASE_DATE_TIMEOUT_SECONDS,
+        )
+        if not success:
+            self.logger.debug(f"[{self.repo_name}] Could not date {name} {version}")
+            return None
+        released = safe_json_parse(stdout)
+        if not isinstance(released, dict):
+            return None
+        return parse_registry_timestamp(released.get(version))
+
+    def _old_enough(self, dep_file: str, candidates: list[tuple[str, str, str]]) -> list[str]:
+        """The candidates old enough to take, one line each.
+
+        A candidate that cannot be dated is kept: not knowing its age is not
+        the same as knowing it is too new, and dropping it would hide an
+        eligible update behind a lookup that failed.
+        """
+        minimum_age = self.config.dependency_min_age_days
+        cutoff = datetime.now(UTC) - timedelta(days=minimum_age)
+        eligible = []
+        for name, installed, newest in candidates:
+            released = self._release_date(dep_file, name, newest)
+            if released is not None and released > cutoff:
+                self.logger.debug(
+                    f"[{self.repo_name}] Holding {name} {newest}: released {released.date()}, under {minimum_age} days"
+                )
+                continue
+            age = "release date unknown" if released is None else f"released {released.date()}"
+            eligible.append(f"{name}: {installed} -> {newest} ({age})")
+        return eligible
+
+    def outdated_report(self, dep_files: list[str]) -> OutdatedReport:
+        """The updates each ecosystem offers that are old enough to take, and what was asked.
+
+        Without a list the agent discovers the outdated set itself, so an
+        unchanged repository answers differently from one run to the next and
+        an eligible update can sit unapplied across several runs.
+
+        The minimum age is applied here rather than left to the agent. No
+        package manager reports a release date, so an agent told to skip recent
+        releases has nothing to apply that rule to and takes what it is shown.
+
+        A manifest with neither an OUTDATED_COMMANDS entry nor a reader of its
+        own contributes nothing, which leaves the agent where it already was
+        rather than telling it that ecosystem is up to date. A report that
+        cannot be read reaches the agent whole and is not answered for, since
+        an unreadable answer is no answer.
+        """
+        updates: dict[str, str] = {}
+        answered: list[str] = []
+        for dep_file in dep_files:
+            if dep_file in REQUIREMENTS_FILES:
+                pinned = self._pypi_outdated(dep_file)
+                if pinned is None:
+                    continue
+                answered.append(dep_file)
+                behind = "\n".join(self._old_enough(dep_file, pinned))
+                if behind:
+                    updates[f"PyPI releases newer than the {dep_file} pins"] = self._within_length(behind)
+                continue
+            command = OUTDATED_COMMANDS.get(dep_file)
+            if not command:
+                continue
+            _, stdout, stderr = self._project_command(
+                command,
+                timeout=self.config.command_timeout_seconds,
+            )
+            output = stdout.strip() or stderr.strip()
+            if not output:
+                # `bundle outdated --parseable` prints nothing when every gem
+                # is current, which is an answer of "no update available"
+                answered.append(dep_file)
+                continue
+            candidates = self._outdated_candidates(dep_file, output)
+            if candidates is None:
+                updates[command] = self._within_length(output)
+                continue
+            answered.append(dep_file)
+            eligible = "\n".join(self._old_enough(dep_file, candidates))
+            if eligible:
+                updates[command] = self._within_length(eligible)
+        self.logger.debug(f"[{self.repo_name}] Outdated: asked about {answered}, offers from {list(updates)}")
+        return OutdatedReport(updates, answered)
+
+    @staticmethod
+    def _within_length(report: str) -> str:
+        """A report cut to what a prompt will carry, saying what was left out.
+
+        Cut on a line boundary: half an entry names a version nothing offered.
+        The count is stated because the prompt tells the agent to work from
+        this list rather than rediscover it, which is the wrong instruction
+        for a list whose end it cannot see.
+        """
+        if len(report) <= OUTDATED_MAX_LENGTH:
+            return report
+        lines = report.splitlines()
+        kept: list[str] = []
+        used = 0
+        for line in lines:
+            used += len(line) + 1
+            if used > OUTDATED_MAX_LENGTH:
+                break
+            kept.append(line)
+        if not kept:
+            # One line longer than the whole budget; a hard cut is all there is
+            return f"{report[:OUTDATED_MAX_LENGTH]}\n... (truncated)"
+        return "\n".join([*kept, f"... ({len(lines) - len(kept)} more, not shown; this list is incomplete)"])
+
+
 class Maintainer:
     """Manages repository maintenance tasks with AI assistance."""
 
@@ -1562,6 +1807,12 @@ class Maintainer:
             config,
             self.logger,
         )
+        self.dependencies = DependencyClient(
+            repo_path,
+            self.repo_name,
+            config,
+            self.logger,
+        )
         # CI is monitored at most once per run; see _handle_post_push_ci
         self._ci_monitored = False
         # Whether this run has put anything of its own on the remote; see
@@ -1571,10 +1822,6 @@ class Maintainer:
         # Whether this run pushed the branch at all, whoever wrote the commits
         # it carried; see the CI monitoring in _maintain_after_merge
         self.pushed_head = False
-        # Release feeds already fetched this run, keyed by project name; see
-        # _pypi_releases. Reading one answers both what is newest and when it
-        # was published, so the second question must not fetch it again
-        self._pypi_feeds: dict[str, list[tuple[str, datetime]] | None] = {}
         self._verification_blocked: str | None = None
         self._last_patch_verification_output: str | None = None
         self._deadline: float | None = None
@@ -1665,11 +1912,7 @@ class Maintainer:
                 # anything the agent left behind that it never reported, so
                 # name the files going into the commit.
                 self._log_staged_files(staged)
-                success, _, stderr = run_git(
-                    ["commit", "-m", message],
-                    self.repo_path,
-                    timeout=self.git.hook_timeout,
-                )
+                success, _, stderr = self.git.commit(message)
                 if not success:
                     self.logger.warning(f"[{self.repo_name}] Command failed: git commit\n{stderr}")
                     return False, False
@@ -1692,7 +1935,7 @@ class Maintainer:
             return True, False
 
         self.logger.debug(f"[{self.repo_name}] Pushing to remote...")
-        success, _, stderr = run_git(["push"], self.repo_path, timeout=self.git.hook_timeout)
+        success, _, stderr = self.git.push()
         if not success:
             self.logger.warning(f"[{self.repo_name}] Command failed: git push\n{stderr}")
             if committed and pre_commit_sha:
@@ -1727,10 +1970,6 @@ class Maintainer:
             raise CheckContractError("Missing Makefile verification interface")
         if shutil.which("make") is None:
             raise CheckContractError("GNU Make executable is unavailable")
-
-    def _project_command(self, command: str, timeout: int) -> CommandResult:
-        """Run a dependency query using the project's native tools."""
-        return run_command(["sh", "-c", command], self.repo_path, timeout=timeout)
 
     def fix_ci_failure(self, logs: str) -> str:
         """Ask AI to fix a CI failure, verify, commit and push.
@@ -2442,227 +2681,6 @@ class Maintainer:
             return TESTS_FAILED, output
         return TESTS_PASSED, output
 
-    def _outdated_candidates(self, dep_file: str, report: str) -> list[tuple[str, str, str]] | None:
-        """Each (name, installed, newest) an ecosystem's report names.
-
-        None when the report cannot be read, which is not the same as a report
-        that names nothing: an unreadable report reaches the agent whole rather
-        than being filtered down to silence.
-        """
-        if dep_file == "Gemfile":
-            matched = [BUNDLE_OUTDATED_LINE.match(line) for line in report.splitlines()]
-            gems = [(m.group(1), m.group(3), m.group(2)) for m in matched if m]
-            # The command prints nothing when every gem is current, so output
-            # carrying no gem line is something other than a list of gems.
-            return gems or None
-        if dep_file == "package.json":
-            parsed = safe_json_parse(report)
-            if not isinstance(parsed, dict):
-                return None
-            packages = []
-            for name, reported in parsed.items():
-                # npm reports a list where one package is installed at more
-                # than one location, and a bare object otherwise.
-                entry = reported[0] if isinstance(reported, list) and reported else reported
-                if not isinstance(entry, dict) or not isinstance(entry.get("latest"), str):
-                    continue
-                installed = entry.get("current")
-                packages.append((name, installed if isinstance(installed, str) else "missing", entry["latest"]))
-            return packages
-        return None
-
-    def _release_date(self, dep_file: str, name: str, version: str) -> datetime | None:
-        """When a package's version was published, or None when it cannot be dated."""
-        if dep_file == "Gemfile":
-            return self._rubygems_release_date(name, version)
-        if dep_file == "package.json":
-            return self._npm_release_date(name, version)
-        if dep_file in REQUIREMENTS_FILES:
-            releases = self._pypi_releases(name)
-            return next((published for v, published in releases or [] if v == version), None)
-        return None
-
-    def _pypi_releases(self, name: str) -> list[tuple[str, datetime]] | None:
-        """A PyPI project's recent releases, newest first, or None when it cannot say.
-
-        Fetched once per run per project: one feed answers both what is newest
-        and when each version was published.
-        """
-        if name in self._pypi_feeds:
-            return self._pypi_feeds[name]
-        url = PYPI_RELEASES_URL.format(name=quote(name, safe=""))
-        try:
-            # The URL is an https constant whose only interpolated part is
-            # percent-encoded, so no other scheme or host is reachable here.
-            with urllib.request.urlopen(url, timeout=RELEASE_DATE_TIMEOUT_SECONDS) as response:  # noqa: S310
-                feed = response.read().decode("utf-8", "replace")
-        except OSError as error:
-            self.logger.debug(f"[{self.repo_name}] Could not read the release feed for {name}: {error}")
-            self._pypi_feeds[name] = None
-            return None
-        releases = []
-        for version, published in PYPI_RELEASE_ITEM.findall(feed):
-            # A feed entry whose date will not parse is one release lost, not
-            # a reason to discard the rest of the project's history.
-            with contextlib.suppress(TypeError, ValueError):
-                releases.append((version.strip(), parsedate_to_datetime(published)))
-        # A project the feed names no release for answers nothing, which is not
-        # an answer that its pin is current.
-        self._pypi_feeds[name] = releases or None
-        return self._pypi_feeds[name]
-
-    def _pypi_outdated(self, dep_file: str) -> list[tuple[str, str, str]] | None:
-        """Each (name, pinned, newest) a requirements file's `==` pins are behind on.
-
-        None when the file names no pin this can check, or when PyPI answered
-        for none of them. A file whose pins are all current returns an empty
-        list, which is an answer rather than a silence.
-        """
-        try:
-            text = (self.repo_path / dep_file).read_text()
-        except OSError as error:
-            self.logger.debug(f"[{self.repo_name}] Could not read {dep_file}: {error}")
-            return None
-        candidates = []
-        answered = 0
-        for name, pinned in REQUIREMENT_PIN.findall(text):
-            releases = self._pypi_releases(name)
-            if releases is None:
-                continue
-            answered += 1
-            newest = next((v for v, _ in releases if not PRERELEASE_SUFFIX.search(v)), None)
-            if newest and newest != pinned:
-                candidates.append((name, pinned, newest))
-        return candidates if answered else None
-
-    def _rubygems_release_date(self, name: str, version: str) -> datetime | None:
-        """When RubyGems published a gem version, or None when it cannot say."""
-        url = RUBYGEMS_VERSION_URL.format(name=quote(name, safe=""), version=quote(version, safe=""))
-        try:
-            # The URL is an https constant whose only interpolated parts are
-            # percent-encoded, so no other scheme or host is reachable here.
-            with urllib.request.urlopen(url, timeout=RELEASE_DATE_TIMEOUT_SECONDS) as response:  # noqa: S310
-                payload = json.load(response)
-        except (OSError, ValueError) as error:
-            self.logger.debug(f"[{self.repo_name}] Could not date {name} {version}: {error}")
-            return None
-        if not isinstance(payload, dict):
-            return None
-        return parse_registry_timestamp(payload.get("created_at"))
-
-    def _npm_release_date(self, name: str, version: str) -> datetime | None:
-        """When npm published a package version, or None when it cannot say."""
-        command = NPM_RELEASE_DATES_COMMAND.format(name=shlex.quote(name))
-        success, stdout, _ = self._project_command(
-            command,
-            timeout=RELEASE_DATE_TIMEOUT_SECONDS,
-        )
-        if not success:
-            self.logger.debug(f"[{self.repo_name}] Could not date {name} {version}")
-            return None
-        released = safe_json_parse(stdout)
-        if not isinstance(released, dict):
-            return None
-        return parse_registry_timestamp(released.get(version))
-
-    def _old_enough(self, dep_file: str, candidates: list[tuple[str, str, str]]) -> list[str]:
-        """The candidates old enough to take, one line each.
-
-        A candidate that cannot be dated is kept: not knowing its age is not
-        the same as knowing it is too new, and dropping it would hide an
-        eligible update behind a lookup that failed.
-        """
-        minimum_age = self.config.dependency_min_age_days
-        cutoff = datetime.now(UTC) - timedelta(days=minimum_age)
-        eligible = []
-        for name, installed, newest in candidates:
-            released = self._release_date(dep_file, name, newest)
-            if released is not None and released > cutoff:
-                self.logger.debug(
-                    f"[{self.repo_name}] Holding {name} {newest}: released {released.date()}, under {minimum_age} days"
-                )
-                continue
-            age = "release date unknown" if released is None else f"released {released.date()}"
-            eligible.append(f"{name}: {installed} -> {newest} ({age})")
-        return eligible
-
-    def _outdated_report(self, dep_files: list[str]) -> OutdatedReport:
-        """The updates each ecosystem offers that are old enough to take, and what was asked.
-
-        Without a list the agent discovers the outdated set itself, so an
-        unchanged repository answers differently from one run to the next and
-        an eligible update can sit unapplied across several runs.
-
-        The minimum age is applied here rather than left to the agent. No
-        package manager reports a release date, so an agent told to skip recent
-        releases has nothing to apply that rule to and takes what it is shown.
-
-        A manifest with neither an OUTDATED_COMMANDS entry nor a reader of its
-        own contributes nothing, which leaves the agent where it already was
-        rather than telling it that ecosystem is up to date. A report that
-        cannot be read reaches the agent whole and is not answered for, since
-        an unreadable answer is no answer.
-        """
-        updates: dict[str, str] = {}
-        answered: list[str] = []
-        for dep_file in dep_files:
-            if dep_file in REQUIREMENTS_FILES:
-                pinned = self._pypi_outdated(dep_file)
-                if pinned is None:
-                    continue
-                answered.append(dep_file)
-                behind = "\n".join(self._old_enough(dep_file, pinned))
-                if behind:
-                    updates[f"PyPI releases newer than the {dep_file} pins"] = self._within_length(behind)
-                continue
-            command = OUTDATED_COMMANDS.get(dep_file)
-            if not command:
-                continue
-            _, stdout, stderr = self._project_command(
-                command,
-                timeout=self.config.command_timeout_seconds,
-            )
-            output = stdout.strip() or stderr.strip()
-            if not output:
-                # `bundle outdated --parseable` prints nothing when every gem
-                # is current, which is an answer of "no update available"
-                answered.append(dep_file)
-                continue
-            candidates = self._outdated_candidates(dep_file, output)
-            if candidates is None:
-                updates[command] = self._within_length(output)
-                continue
-            answered.append(dep_file)
-            eligible = "\n".join(self._old_enough(dep_file, candidates))
-            if eligible:
-                updates[command] = self._within_length(eligible)
-        self.logger.debug(f"[{self.repo_name}] Outdated: asked about {answered}, offers from {list(updates)}")
-        return OutdatedReport(updates, answered)
-
-    @staticmethod
-    def _within_length(report: str) -> str:
-        """A report cut to what a prompt will carry, saying what was left out.
-
-        Cut on a line boundary: half an entry names a version nothing offered.
-        The count is stated because the prompt tells the agent to work from
-        this list rather than rediscover it, which is the wrong instruction
-        for a list whose end it cannot see.
-        """
-        if len(report) <= OUTDATED_MAX_LENGTH:
-            return report
-        lines = report.splitlines()
-        kept: list[str] = []
-        used = 0
-        for line in lines:
-            used += len(line) + 1
-            if used > OUTDATED_MAX_LENGTH:
-                break
-            kept.append(line)
-        if not kept:
-            # One line longer than the whole budget; a hard cut is all there is
-            return f"{report[:OUTDATED_MAX_LENGTH]}\n... (truncated)"
-        return "\n".join([*kept, f"... ({len(lines) - len(kept)} more, not shown; this list is incomplete)"])
-
     def update_dependencies(self) -> MaintainResult:
         """Update dependencies by asking AI to analyze and execute updates directly.
 
@@ -2692,7 +2710,7 @@ class Maintainer:
 
         self.logger.info(f"[{self.repo_name}] Asking AI to update dependencies...")
 
-        outdated = self._outdated_report(dep_files)
+        outdated = self.dependencies.outdated_report(dep_files)
         minimum_age = self.config.dependency_min_age_days
         # Only the manifests in OUTDATED_COMMANDS arrive filtered by age, and
         # within those an entry that could not be dated is passed through
@@ -2712,8 +2730,9 @@ class Maintainer:
         # Scoped to the list. Directing the agent at the manifests no query
         # covers sends it researching an ecosystem it cannot date; the rule
         # above still governs those, stated rather than delegated. Within the
-        # list an undated entry is the agent's call, matching _old_enough,
-        # which keeps such a candidate rather than judging it too new.
+        # list an undated entry is the agent's call, matching
+        # DependencyClient._old_enough, which keeps such a candidate rather than
+        # judging it too new.
         unfiltered = (
             "Entries carrying a release date are already past that limit; an entry without one "
             "could not be dated, so age-check it yourself. "
