@@ -296,6 +296,8 @@ class TestReadOnlyRepositoryInventory:
         origins = {
             "github.com/left/checkout": "git@github.com:Andornaut/Project.git",
             "duplicate": "https://github.com/andornaut/project",
+            "userinfo": "https://user@github.com/andornaut/userinfo",
+            "port": "ssh://git@github.com:22/andornaut/port.git",
             "github.com/right/checkout": "https://github.com/BiniamBekele/Project.git",
             "archive": "https://github.com/andornaut/archive",
             "fork": "https://github.com/biniambekele/fork",
@@ -308,12 +310,14 @@ class TestReadOnlyRepositoryInventory:
             assert gm.run_git(["init", "--quiet"], checkout)[0]
             assert gm.run_git(["remote", "add", "origin", origin], checkout)[0]
         assert gm.find_repos(tmp_path, MagicMock()) == [
-            tmp_path / name for name in ("archive", "duplicate", "fork", "transfer", "unrelated")
+            tmp_path / name for name in ("archive", "duplicate", "fork", "port", "transfer", "unrelated", "userinfo")
         ]
 
         metadata = {
             "andornaut/project": ("andornaut/Project", False, False),
             "biniambekele/project": ("biniambekele/Project", False, False),
+            "andornaut/userinfo": ("andornaut/userinfo", False, False),
+            "andornaut/port": ("andornaut/port", False, False),
             "andornaut/archive": ("andornaut/archive", True, False),
             "biniambekele/fork": ("biniambekele/fork", False, True),
             "andornaut/transfer": ("other/transfer", False, False),
@@ -338,7 +342,12 @@ class TestReadOnlyRepositoryInventory:
         monkeypatch.setattr(gm.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("git", "gh") else None)
         monkeypatch.setattr(sys, "argv", ["ai-maintainer", "--list-repos", "--base-dir", str(tmp_path)])
         assert gm.main() == 0
-        assert capsys.readouterr().out == "andornaut/Project\nbiniambekele/Project\n"
+        assert capsys.readouterr().out.splitlines() == [
+            "andornaut/port",
+            "andornaut/Project",
+            "andornaut/userinfo",
+            "biniambekele/Project",
+        ]
         assert sorted(seen) == sorted(metadata)
         maintain.assert_not_called()
         prerequisites.assert_not_called()
@@ -1193,6 +1202,7 @@ class TestGitHubClientCi:
         "remote",
         [
             "https://github.example.com/owner/repo",
+            "https://github.com/owner/repo?page=2",
             "",
         ],
     )

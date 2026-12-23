@@ -128,17 +128,14 @@ GITHUB_URL_PREFIX = "https://github.com/"
 
 # Every github.com remote form git accepts: scp-like (git@github.com:o/r),
 # https (with or without token userinfo), ssh:// (with or without a port), and
-# git://. Anchored on the host so other forges do not match.
+# git://. Anchored on the host so other forges do not match, and limited to the
+# characters GitHub allows in names, since the result goes into API paths.
 GITHUB_REMOTE_RE = re.compile(
-    r"^(?:https?://|git://|ssh://)?(?:[^@/]+@)?github\.com(?::\d+)?[:/]"
-    r"(?P<owner>[^/]+)/(?P<name>[^/]+?)(?:\.git)?/?$"
-)
-DISCOVERY_OWNERS = ("andornaut", "biniambekele")
-DISCOVERY_ORIGIN_RE = re.compile(
-    r"(?:(?:https?://|ssh://git@|git://)github\.com/|git@github\.com:)"
-    r"([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?",
+    r"(?:https?://|git://|ssh://)?(?:[^@/]+@)?github\.com(?::\d+)?[:/]"
+    r"(?P<owner>[a-z0-9_-]+)/(?P<name>[a-z0-9_.-]+?)(?:\.git)?/?",
     re.IGNORECASE | re.ASCII,
 )
+DISCOVERY_OWNERS = ("andornaut", "biniambekele")
 
 # Cap on the CI log text handed to the AI fix path, split between the start and
 # the end of the log. Weighted towards the end: the head only has to name the
@@ -421,6 +418,12 @@ def truncate_ci_log(log: str) -> str:
         return log
     dropped = len(log) - CI_LOG_MAX_LENGTH
     return f"{log[:CI_LOG_HEAD_LENGTH]}\n... ({dropped} characters truncated) ...\n{log[-CI_LOG_TAIL_LENGTH:]}"
+
+
+def parse_github_remote(url: str) -> str | None:
+    """The 'owner/name' a remote URL names, or None if it is not on github.com."""
+    match = GITHUB_REMOTE_RE.fullmatch(url.strip())
+    return f"{match['owner']}/{match['name']}" if match else None
 
 
 def safe_json_parse(text: str, default: Any = None) -> Any:
@@ -907,12 +910,7 @@ class GitHubClient:
         that name.
         """
         url = self._git.get_remote_url()
-        if not url:
-            return None
-        match = GITHUB_REMOTE_RE.match(url.strip())
-        if not match:
-            return None
-        return f"{match.group('owner')}/{match.group('name')}"
+        return parse_github_remote(url) if url else None
 
     @functools.cached_property
     def repo_url(self) -> str | None:
@@ -3082,11 +3080,9 @@ def owned_github_origins(base_dir: Path, timeout: int) -> set[str]:
         )
         if not success and error:
             raise RepositoryDiscoveryError(f"Cannot read the Git origin for {directory}")
-        match = DISCOVERY_ORIGIN_RE.fullmatch(output.partition("\0")[0])
-        if match:
-            name = match[1].lower()
-            if name.partition("/")[0] in DISCOVERY_OWNERS:
-                origins.add(name)
+        name = (parse_github_remote(output.partition("\0")[0]) or "").lower()
+        if name.partition("/")[0] in DISCOVERY_OWNERS:
+            origins.add(name)
     return origins
 
 
