@@ -8,11 +8,11 @@ Automated GitHub repository maintenance with AI-powered dependency updates, test
 
 ## Requirements
 
-| Requirement | Details |
-| --- | --- |
-| Python | 3.12 or newer |
-| Tools | Git, GNU Make, [GitHub CLI](https://cli.github.com/), and each project's container tooling |
-| AI agent | [Claude Code CLI](https://code.claude.com/docs), or any command that reads a prompt on argv (e.g. [Ollama](https://ollama.com/)) |
+| Requirement | Details                                                                                                                          |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Python      | 3.12 or newer                                                                                                                    |
+| Tools       | Git, GNU Make, [GitHub CLI](https://cli.github.com/), and each project's container tooling                                       |
+| AI agent    | [Claude Code CLI](https://code.claude.com/docs), or any command that reads a prompt on argv (e.g. [Ollama](https://ollama.com/)) |
 
 The GitHub CLI must be authenticated. ai-maintainer checks authentication at startup and exits if it fails. CI status, write-access detection and dependabot verification use the GitHub API.
 
@@ -62,15 +62,15 @@ names with `--exclude` to limit the inventory.
 
 Each repository is taken through these steps in order:
 
-| # | Step |
-| --- | --- |
-| 1 | Validate: a git repo, on its default branch, clean tree, writable |
-| 2 | Check CI, and fix a failure left by an earlier run |
-| 3 | Merge dependabot PRs on GitHub, then pull |
-| 4 | Ask the agent to update direct dependencies |
-| 5 | Run the full project verification gate, and ask the agent to fix failures |
-| 6 | Commit what the agent changed, and push |
-| 7 | Monitor CI when the baseline commit had checks or its status could not be read, and try to fix failures from this run |
+| #   | Step                                                                                                                  |
+| --- | --------------------------------------------------------------------------------------------------------------------- |
+| 1   | Validate: a git repo, on its default branch, clean tree, writable                                                     |
+| 2   | Check CI, and fix a failure left by an earlier run                                                                    |
+| 3   | Merge dependabot PRs on GitHub, then pull                                                                             |
+| 4   | Ask the agent to update direct dependencies                                                                           |
+| 5   | Run the full project verification gate, and ask the agent to fix failures                                             |
+| 6   | Commit what the agent changed, and push                                                                               |
+| 7   | Monitor CI when the baseline commit had checks or its status could not be read, and try to fix failures from this run |
 
 ### Skipped repositories
 
@@ -94,12 +94,12 @@ Dry runs still require authentication, a clean default branch, a root `Makefile`
 
 Step 4 asks the package managers what is out of date and hands the agent that list, so successive runs over an unchanged repository agree on what is available.
 
-| Manifest | Asked | Dated against |
-| --- | --- | --- |
-| `Gemfile` | `bundle outdated --parseable` | RubyGems |
-| `package.json` | `npm outdated --json` | npm |
-| `requirements.txt`, `requirements-dev.txt` | its `==` pins | PyPI |
-| Everything else | nothing | nothing |
+| Manifest                                   | Asked                         | Dated against |
+| ------------------------------------------ | ----------------------------- | ------------- |
+| `Gemfile`                                  | `bundle outdated --parseable` | RubyGems      |
+| `package.json`                             | `npm outdated --json`         | npm           |
+| `requirements.txt`, `requirements-dev.txt` | its `==` pins                 | PyPI          |
+| Everything else                            | nothing                       | nothing       |
 
 For pip requirements, ai-maintainer reads the pins directly rather than querying the installed environment with `pip list --outdated`. Its PyPI lookup excludes pre-release and development versions. Ruby and npm candidates come from their package managers' reports.
 
@@ -154,29 +154,29 @@ Each attempt names the run that supplied its log. This may differ from the newes
 
 ## Options
 
-| Flag | Description |
-| --- | --- |
-| `-d`, `--base-dir DIR` | Checkout or directory of checkouts (default: current directory) |
-| `--list-repos` | Print the recursive, read-only inventory of active owned GitHub repositories |
-| `-n`, `--dry-run` | Preview without making changes |
-| `--limit N` | Stop after N repos have been changed, successfully or not |
-| `-e`, `--exclude REPO` | Exclude a repository by name (repeatable) |
-| `--no-merge-dependabot` | Skip merging dependabot PRs |
-| `--no-update-dependencies` | Skip dependency updates |
-| `--no-run-tests` | Skip the full `make check` gate |
-| `--no-push` | Commit locally, do not push |
-| `--dependency-min-age-days N` | Skip dependencies newer than N days (default: 0) |
-| `--max-fix-attempts N` | Max agent fix attempts per repo (default: 4) |
-| `--agent-command CMD` | AI agent executable (default: `claude`) |
-| `--agent-flags FLAGS` | Flags passed to the agent (default: `--dangerously-skip-permissions`) |
-| `--agent-timeout N` | Seconds per agent invocation (default: 300) |
-| `--lint-timeout N` | Seconds added to the aggregate gate budget (default: 180) |
-| `--test-timeout N` | Seconds added to the gate budget, and the budget for hook-firing Git operations (default: 600) |
-| `--command-timeout N` | Seconds for git, gh and other shell commands (default: 120) |
-| `--ci-timeout N` | Minutes to wait for CI (default: 10) |
-| `--repo-timeout N` | Minutes budgeted per repository, checked between fix attempts and used to cap CI waits (default: 60, 0 for no limit) |
-| `-v`, `--verbose` | Debug output |
-| `-q`, `--quiet` | Warnings, errors and the end-of-run summary only |
+| Flag                          | Description                                                                                                          |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `-d`, `--base-dir DIR`        | Checkout or directory of checkouts (default: current directory)                                                      |
+| `--list-repos`                | Print the recursive, read-only inventory of active owned GitHub repositories                                         |
+| `-n`, `--dry-run`             | Preview without making changes                                                                                       |
+| `--limit N`                   | Stop after N repos have been changed, successfully or not                                                            |
+| `-e`, `--exclude REPO`        | Exclude a repository by name (repeatable)                                                                            |
+| `--no-merge-dependabot`       | Skip merging dependabot PRs                                                                                          |
+| `--no-update-dependencies`    | Skip dependency updates                                                                                              |
+| `--no-run-tests`              | Skip the full `make check` gate                                                                                      |
+| `--no-push`                   | Commit locally, do not push                                                                                          |
+| `--dependency-min-age-days N` | Skip dependencies newer than N days (default: 0)                                                                     |
+| `--max-fix-attempts N`        | Max agent fix attempts per repo (default: 4)                                                                         |
+| `--agent-command CMD`         | AI agent executable (default: `claude`)                                                                              |
+| `--agent-flags FLAGS`         | Flags passed to the agent (default: `--dangerously-skip-permissions`)                                                |
+| `--agent-timeout N`           | Seconds per agent invocation (default: 300)                                                                          |
+| `--lint-timeout N`            | Seconds added to the aggregate gate budget (default: 180)                                                            |
+| `--test-timeout N`            | Seconds added to the gate budget, and the budget for hook-firing Git operations (default: 600)                       |
+| `--command-timeout N`         | Seconds for git, gh and other shell commands (default: 120)                                                          |
+| `--ci-timeout N`              | Minutes to wait for CI (default: 10)                                                                                 |
+| `--repo-timeout N`            | Minutes budgeted per repository, checked between fix attempts and used to cap CI waits (default: 60, 0 for no limit) |
+| `-v`, `--verbose`             | Debug output                                                                                                         |
+| `-q`, `--quiet`               | Warnings, errors and the end-of-run summary only                                                                     |
 
 ## Security
 
@@ -190,13 +190,13 @@ What is trusted: the GitHub CLI's authentication, dependabot's identity as repor
 
 ### Risks
 
-| Risk | Detail |
-| --- | --- |
-| Agent privileges | Shell commands run as your user with no sandbox. A successful injection, or a malicious `postinstall`, has your full access. |
-| Unverified package contents | Updates are checked for age, not legitimacy. A compromised upstream release is merged like any other. |
-| Data sent to the AI provider | CI logs (up to 20 KB), test output and dependency files leave your machine. CI logs can contain secrets a workflow echoed. |
-| Red default branch | An unfixable CI failure is left in place, deliberately (see below), so an unattended run can leave the branch broken. |
-| Unverified commits | A passing project gate does not establish that its checks include a test suite. |
+| Risk                         | Detail                                                                                                                       |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Agent privileges             | Shell commands run as your user with no sandbox. A successful injection, or a malicious `postinstall`, has your full access. |
+| Unverified package contents  | Updates are checked for age, not legitimacy. A compromised upstream release is merged like any other.                        |
+| Data sent to the AI provider | CI logs (up to 20 KB), test output and dependency files leave your machine. CI logs can contain secrets a workflow echoed.   |
+| Red default branch           | An unfixable CI failure is left in place, deliberately (see below), so an unattended run can leave the branch broken.        |
+| Unverified commits           | A passing project gate does not establish that its checks include a test suite.                                              |
 
 ### Mitigations
 

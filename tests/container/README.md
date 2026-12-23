@@ -3,12 +3,12 @@
 Run these commands from the repository root. The launchers need Bash, Git,
 Docker and GNU core utilities on the host. Make targets also need GNU Make.
 
-| Command | Checks |
-| --- | --- |
+| Command      | Checks                                                                                    |
+| ------------ | ----------------------------------------------------------------------------------------- |
 | `make check` | Shell syntax, Ruff lint and formatting, pytest, byte-compilation, Markdown and ShellCheck |
-| `make lint` | Shell syntax, Ruff lint and formatting, Markdown and ShellCheck |
-| `make test` | Full pytest suite |
-| `make build` | Byte-compile the executable and test module without producing a release artifact |
+| `make lint`  | Shell syntax, Ruff lint and formatting, Markdown and ShellCheck                           |
+| `make test`  | Full pytest suite                                                                         |
+| `make build` | Byte-compile the executable and test module without producing a release artifact          |
 
 CI runs the same native checks in stock containers, with separate Python,
 Markdown and ShellCheck phases.
