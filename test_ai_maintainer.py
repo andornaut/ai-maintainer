@@ -1512,6 +1512,96 @@ class TestPypiReleases:
         assert report.updates == {}
 
 
+class TestStableVersionKey:
+    """Which versions can be ranked, and how."""
+
+    def test_versions_rank_by_number_rather_than_text(self):
+        assert gm.stable_version_key("1.10.0") > gm.stable_version_key("1.9.3")
+
+    def test_trailing_zeros_do_not_make_a_newer_release(self):
+        assert gm.stable_version_key("1.0") == gm.stable_version_key("1.0.0")
+
+    @pytest.mark.parametrize("version", ["2.0.0rc1", "2.0.0-beta.1", "2.0.0.pre", "missing", ""])
+    def test_anything_but_a_final_release_is_not_ranked(self, version):
+        assert gm.stable_version_key(version) is None
+
+
+class TestNewestEligible:
+    """A newest release inside the window gives way to the newest one outside it."""
+
+    CUTOFF = datetime(2026, 8, 1, tzinfo=UTC)
+
+    def _client(self, repo_path, default_config, monkeypatch, payload):
+        body = json.dumps(payload)
+        asked = []
+
+        @contextlib.contextmanager
+        def urlopen(request, timeout=None):
+            asked.append(request.full_url)
+            yield io.BytesIO(body.encode())
+
+        def run(self, command, timeout):
+            asked.append(command)
+            return True, body, ""
+
+        monkeypatch.setattr(gm.urllib.request, "urlopen", urlopen)
+        monkeypatch.setattr(gm.DependencyClient, "_project_command", run)
+        return make_maintainer(repo_path, default_config, dry_run=False).dependencies, asked
+
+    def test_pypi_skips_yanked_and_prerelease_files(self, repo_path, default_config, monkeypatch):
+        def file(name, day, yanked=False):
+            return {"filename": name, "upload-time": f"2026-07-{day:02}T00:00:00Z", "yanked": yanked}
+
+        files = [
+            file("my_pkg-1.9.0-py3-none-any.whl", 1),
+            file("my-pkg-1.10.0.tar.gz", 2),
+            file("my_pkg-1.11.0-py3-none-any.whl", 3, yanked="broken"),
+            file("my_pkg-1.12.0rc1-py3-none-any.whl", 4),
+        ]
+        client, asked = self._client(repo_path, default_config, monkeypatch, {"files": files})
+        found = client._newest_eligible("requirements.txt", ("my-pkg", "1.8.0", "2.0.0"), self.CUTOFF)
+        assert found == ("1.10.0", datetime(2026, 7, 2, tzinfo=UTC))
+        assert asked == ["https://pypi.org/simple/my-pkg/"]
+
+    def test_npm_skips_unpublished_versions_and_those_above_latest(self, repo_path, default_config, monkeypatch):
+        day = "2026-07-01T00:00:00.000Z"
+        payload = {
+            "time": {"created": day, "1.1.0": day, "1.2.0": day, "3.0.0": day},
+            "versions": ["1.1.0", "3.0.0"],
+        }
+        client, asked = self._client(repo_path, default_config, monkeypatch, payload)
+        found = client._newest_eligible("package.json", ("left; pad", "1.0.0", "2.0.0"), self.CUTOFF)
+        assert found == ("1.1.0", datetime(2026, 7, 1, tzinfo=UTC))
+        assert asked == ["npm view 'left; pad' time versions --json"]
+
+    def test_rubygems_skips_releases_inside_the_window(self, repo_path, default_config, monkeypatch):
+        payload = [
+            {"number": "1.2.0", "created_at": "2026-08-02T00:00:00.000Z"},
+            {"number": "1.1.0", "created_at": "2026-07-01T00:00:00.000Z"},
+        ]
+        client, asked = self._client(repo_path, default_config, monkeypatch, payload)
+        found = client._newest_eligible("Gemfile", ("../evil", "1.0.0", "1.3.0"), self.CUTOFF)
+        assert found == ("1.1.0", datetime(2026, 7, 1, tzinfo=UTC))
+        assert asked == ["https://rubygems.org/api/v1/versions/..%2Fevil.json"]
+
+    def test_the_installed_version_is_not_an_update(self, repo_path, default_config, monkeypatch):
+        payload = [{"number": n, "created_at": "2026-07-01T00:00:00.000Z"} for n in ("1.0.0", "0.9.0")]
+        client, _ = self._client(repo_path, default_config, monkeypatch, payload)
+        assert client._newest_eligible("Gemfile", ("rake", "1.0.0", "1.3.0"), self.CUTOFF) is None
+
+    def test_an_unknown_installed_version_is_not_given_a_fallback(self, repo_path, default_config, monkeypatch):
+        # Nothing says an older release would not be a downgrade
+        client, asked = self._client(repo_path, default_config, monkeypatch, {})
+        assert client._newest_eligible("package.json", ("react", "missing", "2.0.0"), self.CUTOFF) is None
+        assert asked == []
+
+    @pytest.mark.parametrize("dep_file", ["Gemfile", "package.json", "requirements.txt"])
+    @pytest.mark.parametrize("payload", [None, [], {}, "text", {"files": [None], "time": [], "versions": 1}, [None]])
+    def test_an_unreadable_history_offers_nothing(self, repo_path, default_config, monkeypatch, dep_file, payload):
+        client, _ = self._client(repo_path, default_config, monkeypatch, payload)
+        assert client._newest_eligible(dep_file, ("pkg", "1.0.0", "2.0.0"), self.CUTOFF) is None
+
+
 class TestOutdatedReport:
     """The agent works from what the package managers report, not from memory."""
 
@@ -1552,6 +1642,16 @@ class TestOutdatedReport:
         # new must not be handed to the agent to rediscover, which would give
         # back exactly what the limit held
         assert report.answered == ["package.json"]
+
+    def test_an_older_release_outside_the_window_is_offered_instead(self, repo_path, default_config, monkeypatch):
+        report = json.dumps({"eslint": {"current": "9.39.5", "latest": "10.9.0"}})
+        recent = datetime.now(UTC) - timedelta(days=8)
+        maintainer, _ = self._maintainer(repo_path, default_config, monkeypatch, (False, report, ""), released=recent)
+        history = [("10.9.0", recent), ("10.8.0", OLD_RELEASE)]
+        maintainer.dependencies._release_history = MagicMock(return_value=history)
+        assert maintainer.dependencies.outdated_report(["package.json"]).updates == {
+            "npm outdated --json": "eslint: 9.39.5 -> 10.8.0 (released 2020-01-01)"
+        }
 
     def test_a_candidate_that_cannot_be_dated_is_kept(self, repo_path, default_config, monkeypatch):
         # Not knowing a candidate's age is not the same as knowing it is too

@@ -260,6 +260,19 @@ RUBYGEMS_VERSION_URL = "https://rubygems.org/api/v2/rubygems/{name}/versions/{ve
 NPM_RELEASE_DATES_COMMAND = "npm view {name} time --json"
 RELEASE_DATE_TIMEOUT_SECONDS = 30
 
+# Every release of a package with its date, read only when the newest one is too
+# recent to offer. PyPI's feed stops at 40 releases, which a project releasing
+# daily passes well inside a long minimum age, so its index is read here.
+RUBYGEMS_HISTORY_URL = "https://rubygems.org/api/v1/versions/{name}.json"
+NPM_HISTORY_COMMAND = "npm view {name} time versions --json"
+PYPI_HISTORY_URL = "https://pypi.org/simple/{name}/"
+PYPI_HISTORY_ACCEPT = "application/vnd.pypi.simple.v1+json"
+# A wheel's version is its second dash-separated field, an sdist's its last
+PYPI_FILE_VERSION = re.compile(r"[^-]+-([^-]+)-.+\.whl|.+-([^-]+)\.(?:tar\.gz|zip)")
+
+# A final release made of dotted numbers, the only form ranked against another
+STABLE_VERSION = re.compile(r"\d+(?:\.\d+)*", re.ASCII)
+
 # PyPI's release feed, read instead of its JSON or simple APIs: both of those
 # list every file of every version, which runs to megabytes for a project with
 # many wheels, while the feed is a few kilobytes and carries the two things
@@ -440,6 +453,17 @@ def safe_json_parse(text: str, default: Any = None) -> Any:
         return json.loads(text)
     except json.JSONDecodeError:
         return default
+
+
+def stable_version_key(version: str) -> tuple[int, ...] | None:
+    """A final release's sort key, or None for a version that cannot be ranked."""
+    if not STABLE_VERSION.fullmatch(version):
+        return None
+    parts = [int(part) for part in version.split(".")]
+    # 1.0 and 1.0.0 are the same release
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def parse_registry_timestamp(value: Any) -> datetime | None:
@@ -1685,8 +1709,83 @@ class DependencyClient:
             return None
         return parse_registry_timestamp(released.get(version))
 
+    def _release_history(self, dep_file: str, name: str) -> list[tuple[str, datetime]]:
+        """Every published version of a package that can be dated, in no set order.
+
+        Empty when the registry cannot say. Withdrawn versions are left out.
+        """
+        if dep_file == "Gemfile":
+            listed = self._fetch_json(RUBYGEMS_HISTORY_URL.format(name=quote(name, safe="")))
+            entries = listed if isinstance(listed, list) else []
+            dated = [(e.get("number"), e.get("created_at")) for e in entries if isinstance(e, dict)]
+        elif dep_file == "package.json":
+            success, stdout, _ = self._project_command(
+                NPM_HISTORY_COMMAND.format(name=shlex.quote(name)),
+                timeout=RELEASE_DATE_TIMEOUT_SECONDS,
+            )
+            listed = safe_json_parse(stdout) if success else None
+            times = listed.get("time") if isinstance(listed, dict) else None
+            versions = listed.get("versions") if isinstance(listed, dict) else None
+            # `time` keeps unpublished versions, so `versions` says what exists
+            dated = (
+                [(v, times.get(v)) for v in versions if isinstance(v, str)]
+                if isinstance(times, dict) and isinstance(versions, list)
+                else []
+            )
+        elif dep_file in REQUIREMENTS_FILES:
+            listed = self._fetch_json(PYPI_HISTORY_URL.format(name=quote(name, safe="")), PYPI_HISTORY_ACCEPT)
+            files = listed.get("files") if isinstance(listed, dict) else None
+            dated = []
+            for file in files if isinstance(files, list) else []:
+                match = PYPI_FILE_VERSION.fullmatch(str(file.get("filename"))) if isinstance(file, dict) else None
+                if match and not file.get("yanked"):
+                    dated.append((match[1] or match[2], file.get("upload-time")))
+        else:
+            dated = []
+        parsed = [(version, parse_registry_timestamp(published)) for version, published in dated]
+        history = [(version, published) for version, published in parsed if isinstance(version, str) and published]
+        if not history:
+            self.logger.debug(f"[{self.repo_name}] Could not read the release history of {name}")
+        return history
+
+    def _fetch_json(self, url: str, accept: str = "application/json") -> Any:
+        """A registry's JSON answer, or None when it cannot be read."""
+        try:
+            # Callers build the URL from an https constant whose only
+            # interpolated part is percent-encoded.
+            request = urllib.request.Request(url, headers={"Accept": accept})  # noqa: S310
+            with urllib.request.urlopen(request, timeout=RELEASE_DATE_TIMEOUT_SECONDS) as response:  # noqa: S310
+                return json.load(response)
+        except (OSError, ValueError) as error:
+            self.logger.debug(f"[{self.repo_name}] Could not read {url}: {error}")
+            return None
+
+    def _newest_eligible(
+        self, dep_file: str, candidate: tuple[str, str, str], cutoff: datetime
+    ) -> tuple[str, datetime] | None:
+        """The highest stable release published by the cutoff, between installed and newest.
+
+        None when there is none, or when either end cannot be ranked: without
+        a known installed version an older release could be a downgrade. The
+        newest version bounds it because the package manager chose that one,
+        and a higher number can belong to a release it does not recommend.
+        """
+        name, installed, newest = candidate
+        floor, ceiling = stable_version_key(installed), stable_version_key(newest)
+        if floor is None or ceiling is None:
+            return None
+        eligible = []
+        for version, released in self._release_history(dep_file, name):
+            key = stable_version_key(version)
+            if key is not None and floor < key < ceiling and released <= cutoff:
+                eligible.append((key, version, released))
+        return max(eligible)[1:] if eligible else None
+
     def _old_enough(self, dep_file: str, candidates: list[tuple[str, str, str]]) -> list[str]:
         """The candidates old enough to take, one line each.
+
+        A candidate too new to take is replaced by the newest release that is
+        old enough, so a package released often is not held back for good.
 
         A candidate that cannot be dated is kept: not knowing its age is not
         the same as knowing it is too new, and dropping it would hide an
@@ -1701,7 +1800,10 @@ class DependencyClient:
                 self.logger.debug(
                     f"[{self.repo_name}] Holding {name} {newest}: released {released.date()}, under {minimum_age} days"
                 )
-                continue
+                fallback = self._newest_eligible(dep_file, (name, installed, newest), cutoff)
+                if fallback is None:
+                    continue
+                newest, released = fallback  # noqa: PLW2901
             age = "release date unknown" if released is None else f"released {released.date()}"
             eligible.append(f"{name}: {installed} -> {newest} ({age})")
         return eligible

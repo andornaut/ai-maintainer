@@ -103,7 +103,7 @@ Step 4 asks the package managers what is out of date and hands the agent that li
 
 For pip requirements, ai-maintainer reads the pins directly rather than querying the installed environment with `pip list --outdated`. Its PyPI lookup excludes pre-release and development versions. Ruby and npm candidates come from their package managers' reports.
 
-Anything published within `--dependency-min-age-days` is dropped before the list reaches the agent. **That is the only place the tool applies the limit.** Three cases reach the agent unfiltered:
+Anything published within `--dependency-min-age-days` is dropped before the list reaches the agent. When a package's newest release is too recent, the list offers the newest stable release that is old enough and newer than the installed one, if there is one. That needs both versions to be plain dotted numbers, so a package npm reports as not installed waits for its newest release to age. **That is the only place the tool applies the limit.** Three cases reach the agent unfiltered:
 
 - A manifest with no query. Cargo, Go, `Pipfile` and `pyproject.toml` get no list and no date check.
 - A candidate whose release date could not be read. It is passed on rather than dropped, because not knowing its age is not knowing it is too new.
