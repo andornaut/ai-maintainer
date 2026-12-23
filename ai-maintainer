@@ -3538,8 +3538,8 @@ def main():
                 logger.info(f"Reached limit of {args.limit} repositories with changes, stopping")
                 break
 
-            # Set before the constructor, which detects the toolchain and warns
-            # about what it refuses; those records belong to this repository.
+            # Set first, so every record logged from here on counts against this
+            # repository.
             issues.repo = repo_path.name
             maintainer = Maintainer(repo_path, config)
             try:
