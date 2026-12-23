@@ -74,8 +74,7 @@ jobs:
           stock_begin "$PWD"
           STOCK_OUTPUT_DIR=
           native_image="python:$(cat .python-version)"
-          stock_run "${native_image}" -- sh -ec 'python -m py_compile ai-maintainer test_ai_maintainer.py
-          '
+          stock_run "${native_image}" -- sh tests/container/python build
           stock_finish
 
       - name: Upload build artifact
