@@ -1,9 +1,17 @@
 {
-  "apps": {
+  "projects": {
     "ai-maintainer": {
       "path": ".",
       "short": "ai-maint"
     }
   },
-  "schema": 3
+  "schema": 4,
+  "launch": {
+    "mode": "bypass",
+    "harnesses": {
+      "claude": {
+        "remoteControl": true
+      }
+    }
+  }
 }
