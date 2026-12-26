@@ -10,10 +10,10 @@ Docker and GNU core utilities on the host. Make targets also need GNU Make.
 | `make test`  | Full pytest suite                                                                                              |
 | `make build` | Byte-compile the executable and test module without producing a release artifact                               |
 
-CI runs the same native checks in stock containers, with separate Python,
-Markdown and ShellCheck phases.
+CI runs `make test` and `make lint`, which run the same native checks in stock
+containers through `tests/container/check-stock`.
 Python's image version comes from `.python-version`. The other image versions
-are pinned in `Makefile` and the workflows. Python development dependencies are
+are pinned in `Makefile`. Python development dependencies are
 pinned in `requirements-dev.txt`, and Markdown tooling uses this directory's npm
 manifest and lockfile.
 
