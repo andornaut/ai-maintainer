@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -146,9 +147,9 @@ CI_LOG_HEAD_LENGTH = 5000
 CI_LOG_TAIL_LENGTH = 15000
 CI_LOG_MAX_LENGTH = CI_LOG_HEAD_LENGTH + CI_LOG_TAIL_LENGTH
 
-# Attribution appended to commit messages and squash-merge commit bodies so a
-# later run can recognize work done by this tool (and take responsibility for
-# fixing CI failures it may have caused); see is_latest_commit_from_maintainer
+# Legacy attribution found in commits written by older versions. New commits
+# carry no footer; OWN_STATE_FILE records them locally instead. Keeping this
+# readable lets a later run take responsibility for failures from older runs.
 COMMIT_ATTRIBUTION = f"Created by ai-maintainer\n{TOOL_REPO_URL}"
 
 # Commit title for AI CI-fix commits; also recognized by is_latest_commit_ci_fix
@@ -233,6 +234,27 @@ DEPENDENCY_FILES = (
     "requirements-dev.txt",
     "requirements.txt",
 )
+
+# Lockfiles also invalidate the installed-dependency fingerprint. Install
+# commands themselves are limited to the ecosystems queried below and pinned
+# pip requirements; the agent remains responsible for the other manifests.
+DEPENDENCY_LOCK_FILES = (
+    "Cargo.lock",
+    "Gemfile.lock",
+    "Pipfile.lock",
+    "go.sum",
+    "npm-shrinkwrap.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "yarn.lock",
+)
+
+# Local-only record of commits this tool made, used instead of putting an
+# attribution footer in published commit messages. Legacy footers remain
+# readable so failures from older runs keep their existing behavior.
+OWN_STATE_FILE = "ai-maintainer-state.json"
 
 # Manifests whose outdated set is read here rather than from a package manager.
 # pip has no query for a pinned file: `pip list --outdated` reports whatever
@@ -765,28 +787,74 @@ class GitClient:
         success, stdout, _ = self._run(["git", "log", "-1", "--format=%B"])
         return stdout if success else ""
 
-    def is_latest_commit_from_maintainer(self) -> bool:
-        """Check if the latest commit was created by ai-maintainer.
+    def _own_state_path(self) -> Path:
+        """Locate local state in the main checkout or a linked worktree."""
+        dotgit = self.repo_path / ".git"
+        if dotgit.is_file():
+            try:
+                first_line = dotgit.read_text().splitlines()[0]
+            except (OSError, IndexError):
+                first_line = ""
+            if first_line.startswith("gitdir:"):
+                gitdir = Path(first_line.split(":", 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = self.repo_path / gitdir
+                return gitdir / OWN_STATE_FILE
+        return dotgit / OWN_STATE_FILE
 
-        Matches only the exact attribution block this tool writes into its
-        own commits and the squash merges it performs (see
-        GitHubClient.merge_pr). A mere mention of the tool's name is not
-        attribution, and authorship is not checked (author names are
-        spoofable); neither may trigger the AI fix path. Only HEAD is
-        inspected: once another commit lands on top, earlier tool-made
-        commits are no longer claimed.
+    def _read_own_state(self) -> dict[str, Any]:
+        try:
+            state = json.loads(self._own_state_path().read_text())
+        except (OSError, ValueError):
+            return {}
+        return state if isinstance(state, dict) else {}
+
+    def _current_own_state(self) -> dict[str, Any]:
+        """Return local state only while it names HEAD, never an ancestor."""
+        state = self._read_own_state()
+        if not state:
+            return {}
+        return state if state.get("commit") == self.get_head_sha() else {}
+
+    def record_own_commit(self, sha: str | None = None, ci_fix: bool = False) -> bool:
+        """Record a commit locally without adding anything to its message."""
+        sha = sha or self.get_head_sha()
+        if not sha:
+            return False
+        path = self._own_state_path()
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps({"commit": sha, "ci_fix": ci_fix}) + "\n")
+            temporary.replace(path)
+        except OSError as error:
+            self.logger.warning(f"[{self.repo_name}] Could not record local commit state: {error}")
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            return False
+        return True
+
+    def is_latest_commit_from_maintainer(self) -> bool:
+        """Check local state for new commits and the footer on legacy ones.
+
+        Authorship is not checked because author names are spoofable. Local
+        state matches only HEAD, so a later human commit is never claimed.
         """
-        return COMMIT_ATTRIBUTION in self._latest_commit_message()
+        if COMMIT_ATTRIBUTION in self._latest_commit_message():
+            return True
+        return bool(self._current_own_state())
 
     def is_latest_commit_ci_fix(self) -> bool:
-        """Check if the latest commit is a CI-fix commit made by ai-maintainer.
+        """Check whether HEAD is this tool's previous CI-fix commit.
 
         When CI is failing and HEAD is already one of this tool's CI-fix
         commits, a previous run's fix attempts did not resolve the failure;
         retrying on every run would push an unbounded stream of failed fixes.
         """
         message = self._latest_commit_message()
-        return COMMIT_ATTRIBUTION in message and message.startswith(CI_FIX_COMMIT_TITLE)
+        if COMMIT_ATTRIBUTION in message:
+            return message.startswith(CI_FIX_COMMIT_TITLE)
+        return self._current_own_state().get("ci_fix") is True
 
     def is_workdir_clean(self) -> bool:
         """Check if working directory is clean."""
@@ -985,23 +1053,21 @@ class GitHubClient:
         moved since. Dependabot rebases its own branches, so without it the
         commit that lands can be one that never passed verification.
 
-        The squash-commit body is the PR description with this tool's
-        attribution and the PR's Co-authored-by trailers appended, so the
-        PR's release notes and co-author credits stay in git history and a
-        later run can recognize the merge as ai-maintainer's work (the
-        default body, which varies with the repo's squash-message setting,
-        would be indistinguishable from a human merge). Emdashes and endashes
-        in the description are rewritten as hyphens, since the body becomes a
+        The squash-commit body is the PR description with the PR's
+        Co-authored-by trailers appended, so release notes and co-author
+        credits stay in git history without adding agent attribution. Local
+        state records the merge after it is pulled. Emdashes and endashes in
+        the description are rewritten as hyphens, since the body becomes a
         commit message and no later run can edit one that is already pushed.
         On branches that require a merge queue, gh ignores these flags, so the
-        merge is recorded without attribution and is not recognized later.
+        merge body comes from the repository's squash-message setting.
 
         Returns (success, error) where error is gh's stderr (or stdout) on
         failure, so callers can log the root cause instead of a bare failure.
         """
         pr_body, coauthors = self.get_pr_body_and_coauthors(pr_num)
         # Trailers go in the final block so git interprets them as trailers
-        parts = [pr_body, COMMIT_ATTRIBUTION, "\n".join(coauthors)]
+        parts = [pr_body, "\n".join(coauthors)]
         body = replace_dashes("\n\n".join(p for p in parts if p))
         success, stdout, stderr = self._run(
             [
@@ -1581,10 +1647,70 @@ class DependencyClient:
         # _pypi_releases. Reading one answers both what is newest and when it
         # was published, so the second question must not fetch it again
         self._pypi_feeds: dict[str, list[tuple[str, datetime]] | None] = {}
+        # Manifest content already refreshed in this process. A pull or agent
+        # edit changes the fingerprint, so verification and native hooks never
+        # reuse an installation left stale by new manifests.
+        self._installed_fingerprint: str | None = None
 
     def _project_command(self, command: str, timeout: int) -> CommandResult:
         """Run a dependency query using the project's native tools."""
         return run_command(["sh", "-c", command], self.repo_path, timeout=timeout)
+
+    def _manifest_fingerprint(self) -> str | None:
+        """Hash manifests and lockfiles, or return None when one is unreadable."""
+        digest = hashlib.sha256()
+        for name in (*DEPENDENCY_FILES, *DEPENDENCY_LOCK_FILES):
+            digest.update(name.encode())
+            try:
+                content = (self.repo_path / name).read_bytes()
+            except FileNotFoundError:
+                digest.update(b"\0missing")
+            except OSError:
+                return None
+            else:
+                digest.update(len(content).to_bytes(8, "big"))
+                digest.update(content)
+        return digest.hexdigest()
+
+    def refresh_installed(self) -> CommandResult:
+        """Install changed npm, Bundler and pinned-requirements dependencies.
+
+        The agent still chooses and runs native commands for other ecosystems.
+        Repeating a refresh with unchanged manifests is a no-op, which lets the
+        verification and pre-commit paths share one guard without installing
+        twice. A failed refresh is never cached and stops the caller before a
+        hook can run against the stale installation.
+        """
+        fingerprint = self._manifest_fingerprint()
+        if fingerprint is not None and fingerprint == self._installed_fingerprint:
+            return True, "", ""
+
+        commands: list[list[str]] = []
+        if (self.repo_path / "package.json").is_file():
+            commands.append(["npm", "install", "--no-audit", "--no-fund"])
+        if (self.repo_path / "Gemfile").is_file():
+            commands.append(["bundle", "install"])
+        requirements = [
+            name for name in ("requirements.txt", "requirements-dev.txt") if (self.repo_path / name).is_file()
+        ]
+        if requirements:
+            commands.append(
+                [sys.executable, "-m", "pip", "install", *(arg for name in requirements for arg in ("-r", name))]
+            )
+
+        output: list[str] = []
+        for command in commands:
+            success, stdout, stderr = run_command(command, self.repo_path, timeout=self.config.test_timeout_seconds)
+            output.append(f"Command: {' '.join(command)}\n{stdout}{stderr}")
+            if not success:
+                return False, "\n".join(output), ""
+        # Installations can update a lockfile. Cache the resulting content,
+        # not the pre-install fingerprint, so the next guard does not repeat
+        # an install merely because npm or Bundler rewrote that lockfile.
+        installed_fingerprint = self._manifest_fingerprint()
+        if installed_fingerprint is not None:
+            self._installed_fingerprint = installed_fingerprint
+        return True, "\n".join(output), ""
 
     def _outdated_candidates(self, dep_file: str, report: str) -> list[tuple[str, str, str]] | None:
         """Each (name, installed, newest) an ecosystem's report names.
@@ -1958,7 +2084,7 @@ class Maintainer:
         """Build a descriptive commit message based on what was done."""
         if is_fix:
             title = CI_FIX_COMMIT_TITLE
-            details = ["Fixed CI build failure with AI assistance"]
+            details = ["Fixed CI build failure"]
         elif had_dep_updates:
             title = "chore(deps): update direct dependencies"
             details = ["Updated direct dependencies"]
@@ -1966,8 +2092,7 @@ class Maintainer:
             title = "chore: automated maintenance"
             details = []
 
-        body = [*details, "", COMMIT_ATTRIBUTION] if details else [COMMIT_ATTRIBUTION]
-        return f"{title}\n\n" + "\n".join(body)
+        return f"{title}\n\n" + "\n".join(details) if details else title
 
     def commit_and_push(self, message: str) -> MaintainResult:
         """Commit changes and push to remote.
@@ -1986,6 +2111,7 @@ class Maintainer:
         pre_commit_sha = self.git.get_head_sha()
         workdir_dirty = not self.git.is_workdir_clean()
         committed = False
+        refreshed = False
 
         # Commit if there are uncommitted changes
         if workdir_dirty:
@@ -1993,6 +2119,10 @@ class Maintainer:
                 action = "commit and push" if self.config.push_changes else "commit"
                 self.logger.info(f"[{self.repo_name}] DRY RUN: Would {action} changes")
                 return True, True  # Would have committed
+
+            if not self._refresh_dependencies():
+                return False, False
+            refreshed = True
 
             self.logger.debug(f"[{self.repo_name}] Committing changes...")
 
@@ -2020,6 +2150,7 @@ class Maintainer:
 
         if not self.config.push_changes:
             if committed:
+                self.git.record_own_commit(ci_fix=message.startswith(CI_FIX_COMMIT_TITLE))
                 self.logger.info(f"[{self.repo_name}] Committed locally (push disabled)")
             else:
                 self.logger.debug(f"[{self.repo_name}] Push disabled in config")
@@ -2033,6 +2164,12 @@ class Maintainer:
         if self.config.dry_run:
             self.logger.info(f"[{self.repo_name}] DRY RUN: Would push unpushed commits")
             return True, False
+
+        if not refreshed and not self._refresh_dependencies():
+            return False, False
+        if not committed and not self.git.is_workdir_clean():
+            self.logger.warning(f"[{self.repo_name}] Dependency refresh left uncommitted changes; not pushing")
+            return False, False
 
         self.logger.debug(f"[{self.repo_name}] Pushing to remote...")
         success, _, stderr = self.git.push()
@@ -2052,6 +2189,7 @@ class Maintainer:
         # in earlier always reaches the remote, but naming the repository as
         # changed would credit this run with someone else's commit.
         if committed:
+            self.git.record_own_commit(ci_fix=message.startswith(CI_FIX_COMMIT_TITLE))
             self.changed_remote = True
 
         # Log with commit URL if available
@@ -2101,6 +2239,10 @@ class Maintainer:
             return outcome
 
         self.logger.info(f"[{self.repo_name}] AI fix: {changes}")
+
+        if not self._refresh_dependencies():
+            self._reset_changes()
+            return FIX_FAILED
 
         # TESTS_NOT_RUN is not a rejection: CI is the thing being fixed and
         # will judge the fix. A failing or unstartable suite contradicts it.
@@ -2222,6 +2364,10 @@ class Maintainer:
             return outcome
 
         self.logger.info(f"[{self.repo_name}] AI fix: {changes}")
+
+        if not self._refresh_dependencies():
+            self._reset_changes()
+            return FIX_FAILED
 
         # The verification entrypoint must survive the fix.
         verdict, output = self.run_tests()
@@ -2614,6 +2760,7 @@ class Maintainer:
                 self.git.fetch()
                 merged_sha = self.git.get_upstream_sha()
                 if merged_sha and merged_sha != pre_merge_sha:
+                    self.git.record_own_commit(merged_sha)
                     self._handle_post_push_ci(ci_was_passing, merged_sha)
                 return STATUS_FAILED, False
             # Track the remote's branch head rather than local HEAD: that is
@@ -2627,6 +2774,7 @@ class Maintainer:
                     f"[{self.repo_name}] Could not resolve the upstream ref; monitoring CI on HEAD instead"
                 )
                 remote_sha = self.git.get_head_sha()
+            self.git.record_own_commit(remote_sha)
 
         try:
             return self._maintain_after_merge(ci_was_passing, merged_prs, remote_sha)
@@ -2665,6 +2813,11 @@ class Maintainer:
         # Only run tests if we made changes (merged PRs or updated dependencies).
         # Dry-run merges are simulated, so there is nothing to test or fix.
         had_changes = (bool(merged_prs) and not self.config.dry_run) or had_dep_updates
+        if had_changes and not self._refresh_dependencies():
+            self._reset_changes()
+            if remote_sha:
+                self._handle_post_push_ci(ci_was_passing, remote_sha)
+            return STATUS_FAILED, False
         if had_changes:
             tests_status, test_output = self.run_tests()
             if tests_status == TESTS_BLOCKED:
@@ -2761,6 +2914,18 @@ class Maintainer:
             return []
 
         return self._merge_prs_on_github(safe_prs)
+
+    def _refresh_dependencies(self) -> bool:
+        """Refresh changed installations before verification or native hooks."""
+        if self.config.dry_run:
+            return True
+        success, stdout, stderr = self.dependencies.refresh_installed()
+        if not success:
+            self.logger.warning(f"[{self.repo_name}] Dependency refresh failed\n{stdout}{stderr}")
+            return False
+        if stdout:
+            self.logger.debug(f"[{self.repo_name}] Dependency refresh\n{stdout}")
+        return True
 
     def run_tests(self) -> TestResult:
         """Run the project-owned verification gate once without inferring its checks."""

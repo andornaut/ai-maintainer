@@ -86,7 +86,7 @@ Before pulling and before dependency work, ai-maintainer checks that a root `Mak
 
 The project's Make targets own runtime versions, dependency setup, container isolation and cleanup. The consumer invokes them without managing Docker.
 
-Dependency queries, installs and updates use native project tools on the host. Git uses host authentication and the project's hooks. The AI agent is instructed to verify with `make check` and preserve lint, test and build configuration. This instruction does not sandbox the agent's host process.
+Dependency queries, installs and updates use native project tools on the host. After dependency changes, merges and AI fixes, ai-maintainer refreshes changed npm, Bundler and pinned-requirements installations before verification and again before hook-firing Git operations when needed. Unchanged manifest and lockfile content is cached within the run. Other ecosystems keep the agent's native install command. A failed refresh stops verification or the Git operation, and a refresh never leaves uncommitted files on a clean branch being pushed. Git uses host authentication and the project's hooks. The AI agent is instructed to verify with `make check` and preserve lint, test and build configuration. This instruction does not sandbox the agent's host process.
 
 Dry runs still require authentication, a clean default branch, a root `Makefile` and `make` on `PATH`. They read CI and dependabot PRs, but do not pull, probe push access, merge PRs, invoke the agent, update dependencies or run the verification gate.
 
@@ -113,13 +113,13 @@ In all three the limit is stated to the agent and the agent decides. Treat it as
 
 ### Merging dependabot PRs
 
-Step 3 squash-merges each verified PR with a body built from the PR description, this tool's attribution and the PR's `Co-authored-by` trailers. This preserves release notes and credits and lets a later run recognize the merge as its own. On branches requiring a merge queue, GitHub CLI ignores the supplied merge body, so the tool cannot recognize that merge by its attribution.
+Step 3 squash-merges each verified PR with a body built from the PR description and the PR's `Co-authored-by` trailers. This preserves release notes and credits without adding agent attribution. After the merge is pulled, ai-maintainer records its commit SHA and whether it was a CI fix in `.git/ai-maintainer-state.json`, or the linked worktree's Git directory. Later runs recognize only a matching HEAD, never an ancestor or another author's commit. Legacy attribution footers remain recognizable for failures left by older versions. On branches requiring a merge queue, GitHub CLI ignores the supplied merge body and uses the repository's squash-message setting.
 
 Em dashes and en dashes in the body are rewritten as hyphens, except inside URLs. This keeps quoted changelogs from breaking CI rules that scan commit messages.
 
 ### Pushing
 
-Step 6 pushes all unpushed commits on the branch, including commits that predate the run. Those commits can trigger CI but do not count toward the run's change limit.
+Step 6 pushes all unpushed commits on the branch, including commits that predate the run. Those commits can trigger CI but do not count toward the run's change limit. New commit messages carry no agent attribution footer; successful commits are recorded in the same local state file.
 
 ### Verification
 

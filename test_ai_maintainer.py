@@ -160,7 +160,7 @@ class TestRunCommand:
 
 
 class TestGitClient:
-    """Whether a commit is this tool's own decides if a failure is its to fix."""
+    """Local state and legacy footers identify this tool's own commits."""
 
     def test_a_squash_merge_carrying_the_attribution_is_this_tools_commit(self):
         # A squash merge performed by this tool carries the attribution body
@@ -168,6 +168,29 @@ class TestGitClient:
         message = f"chore(deps): bump lodash (#12)\n\n{gm.COMMIT_ATTRIBUTION}\n"
         client._run = MagicMock(return_value=(True, message, ""))
         assert client.is_latest_commit_from_maintainer() is True
+
+    def test_a_locally_recorded_commit_needs_no_footer(self, repo_path):
+        client = gm.GitClient(repo_path, MagicMock())
+        client._latest_commit_message = MagicMock(return_value="chore: automated maintenance\n")
+        client.get_head_sha = MagicMock(return_value="abc123")
+        assert client.record_own_commit("abc123") is True
+        assert client.is_latest_commit_from_maintainer() is True
+        assert client.is_latest_commit_ci_fix() is False
+
+    def test_a_locally_recorded_ci_fix_is_not_retried(self, repo_path):
+        client = gm.GitClient(repo_path, MagicMock())
+        client._latest_commit_message = MagicMock(return_value=f"{gm.CI_FIX_COMMIT_TITLE}\n")
+        client.get_head_sha = MagicMock(return_value="abc123")
+        assert client.record_own_commit("abc123", ci_fix=True) is True
+        assert client.is_latest_commit_ci_fix() is True
+
+    def test_local_state_does_not_claim_a_later_human_commit(self, repo_path):
+        client = gm.GitClient(repo_path, MagicMock())
+        client._latest_commit_message = MagicMock(return_value="fix: human change\n")
+        client.get_head_sha = MagicMock(return_value="human456")
+        assert client.record_own_commit("abc123", ci_fix=True) is True
+        assert client.is_latest_commit_from_maintainer() is False
+        assert client.is_latest_commit_ci_fix() is False
 
     def test_a_commit_without_the_attribution_is_someone_elses(self):
         client = gm.GitClient(Path("/path/to/my-repo"), MagicMock())
@@ -204,6 +227,25 @@ class TestGitClient:
         ):
             client._run = MagicMock(return_value=(True, message, ""))
             assert client.is_latest_commit_ci_fix() is False, message
+
+
+class TestBuildCommitMessage:
+    """New commit messages carry no agent attribution."""
+
+    @pytest.mark.parametrize(
+        ("had_dep_updates", "is_fix", "expected"),
+        [
+            (True, False, "chore(deps): update direct dependencies\n\nUpdated direct dependencies"),
+            (False, True, f"{gm.CI_FIX_COMMIT_TITLE}\n\nFixed CI build failure"),
+            (False, False, "chore: automated maintenance"),
+        ],
+    )
+    def test_messages_have_no_attribution(self, repo_path, default_config, had_dep_updates, is_fix, expected):
+        maintainer = make_maintainer(repo_path, default_config)
+        message = maintainer.build_commit_message(had_dep_updates, is_fix=is_fix)
+        assert message == expected
+        assert gm.COMMIT_ATTRIBUTION not in message
+        assert "AI assistance" not in message
 
 
 class TestGetDefaultBranch:
@@ -492,12 +534,16 @@ class TestCommitAndPushDirectGit:
         maintainer = self._maintainer(repo_path, default_config)
 
         hook_calls = []
+        events = []
+        maintainer._refresh_dependencies = MagicMock(side_effect=lambda: events.append("refresh") or True)
+        maintainer.git.record_own_commit = MagicMock(return_value=True)
 
         def fake_run_command(cmd, cwd, *a, **k):
             if cmd[:3] == ["git", "diff", "--cached"]:
                 return True, "package.json\n", ""
             if cmd[:2] in (["git", "commit"], ["git", "push"]):
                 hook_calls.append(cmd)
+                events.append(cmd[1])
             return True, "", ""
 
         monkeypatch.setattr(gm, "run_command", fake_run_command)
@@ -506,6 +552,38 @@ class TestCommitAndPushDirectGit:
 
         assert success is True
         assert hook_calls == [["git", "commit", "-m", "fix: bump deps"], ["git", "push"]]
+        assert events == ["refresh", "commit", "push"]
+        maintainer.git.record_own_commit.assert_called_once_with(ci_fix=False)
+
+    def test_a_failed_refresh_prevents_the_commit_hook(self, repo_path, default_config):
+        maintainer = self._maintainer(repo_path, default_config)
+        maintainer._refresh_dependencies = MagicMock(return_value=False)
+        maintainer.git.stage_all = MagicMock()
+        assert maintainer.commit_and_push("fix: bump deps") == (False, False)
+        maintainer.git.stage_all.assert_not_called()
+
+    def test_a_refresh_cannot_leave_uncommitted_changes_before_push(self, repo_path, default_config):
+        maintainer = make_maintainer(repo_path, default_config, dry_run=False, push_changes=True)
+        maintainer.git.get_head_sha = MagicMock(return_value="abc123")
+        maintainer.git.is_workdir_clean = MagicMock(side_effect=[True, False])
+        maintainer.git.has_unpushed_commits = MagicMock(return_value=True)
+        maintainer.git.push = MagicMock()
+        maintainer._refresh_dependencies = MagicMock(return_value=True)
+        assert maintainer.commit_and_push("chore: automated maintenance") == (False, False)
+        maintainer.git.push.assert_not_called()
+
+    def test_a_local_ci_fix_records_its_type_without_pushing(self, repo_path, default_config, monkeypatch):
+        maintainer = make_maintainer(repo_path, default_config, dry_run=False, push_changes=False)
+        maintainer.git.is_workdir_clean = MagicMock(return_value=False)
+        maintainer.git.stage_all = MagicMock(return_value=(True, "", ""))
+        maintainer.git.get_staged_files = MagicMock(return_value=["package.json"])
+        maintainer.git.get_head_sha = MagicMock(return_value="abc123")
+        maintainer.git.record_own_commit = MagicMock(return_value=True)
+        maintainer._refresh_dependencies = MagicMock(return_value=True)
+        monkeypatch.setattr(gm, "run_git", lambda *a, **k: (True, "", ""))
+        message = maintainer.build_commit_message(False, is_fix=True)
+        assert maintainer.commit_and_push(message) == (True, True)
+        maintainer.git.record_own_commit.assert_called_once_with(ci_fix=True)
 
 
 class TestRunGit:
@@ -569,7 +647,7 @@ class TestGitHubClientIsCommitVerified:
 
 
 class TestGitHubClientMergePr:
-    """merge_pr stamps the squash commit so later runs can recognize it."""
+    """merge_pr preserves PR credits without adding agent attribution."""
 
     def _client_with_pr(self, tmp_path, payload, calls):
         client = github_client(tmp_path)
@@ -586,7 +664,7 @@ class TestGitHubClientMergePr:
     def _client_with_pr_body(self, tmp_path, pr_body, calls):
         return self._client_with_pr(tmp_path, {"body": pr_body}, calls)
 
-    def test_the_squash_body_carries_the_attribution(self, tmp_path):
+    def test_the_squash_body_has_no_attribution_footer(self, tmp_path):
         calls = []
         client = self._client_with_pr_body(tmp_path, "Bumps lodash from 1 to 2.", calls)
         success, error = client.merge_pr(42, "cafe1234")
@@ -596,7 +674,8 @@ class TestGitHubClientMergePr:
         assert merge_args[:3] == ["gh", "pr", "merge"]
         assert "--squash" in merge_args
         body = merge_args[merge_args.index("--body") + 1]
-        assert body == f"Bumps lodash from 1 to 2.\n\n{gm.COMMIT_ATTRIBUTION}"
+        assert body == "Bumps lodash from 1 to 2."
+        assert gm.COMMIT_ATTRIBUTION not in body
 
     def test_the_squash_body_carries_no_emdash(self, tmp_path):
         # A changelog quoted into the PR description becomes a commit message
@@ -645,7 +724,8 @@ class TestGitHubClientMergePr:
         assert success is True
         merge_args = calls[-1]
         body = merge_args[merge_args.index("--body") + 1]
-        assert body == (f"Bumps lodash.\n\n{gm.COMMIT_ATTRIBUTION}\n\nCo-authored-by: Alice <alice@example.com>")
+        assert body == "Bumps lodash.\n\nCo-authored-by: Alice <alice@example.com>"
+        assert gm.COMMIT_ATTRIBUTION not in body
 
     def test_a_newline_in_a_coauthor_field_cannot_forge_a_trailer(self, tmp_path):
         calls = []
@@ -1296,6 +1376,69 @@ class TestUpdateDependencies:
         maintainer.git.reset_changes.assert_not_called()
 
 
+class TestRefreshInstalled:
+    """Changed manifests refresh native installs once before hooks use them."""
+
+    def test_supported_manifests_install_and_unchanged_content_is_cached(self, repo_path, default_config, monkeypatch):
+        (repo_path / "package.json").write_text("{}\n")
+        (repo_path / "Gemfile").write_text("source 'https://rubygems.org'\n")
+        (repo_path / "requirements.txt").write_text("alpha==1.0\n")
+        (repo_path / "requirements-dev.txt").write_text("beta==2.0\n")
+        client = make_maintainer(repo_path, default_config).dependencies
+        calls = []
+
+        def fake_run(command, cwd, timeout=None):
+            calls.append((command, cwd, timeout))
+            return True, "", ""
+
+        monkeypatch.setattr(gm, "run_command", fake_run)
+        assert client.refresh_installed()[0] is True
+        assert [call[0] for call in calls] == [
+            ["npm", "install", "--no-audit", "--no-fund"],
+            ["bundle", "install"],
+            [sys.executable, "-m", "pip", "install", "-r", "requirements.txt", "-r", "requirements-dev.txt"],
+        ]
+        assert all(call[1] == repo_path for call in calls)
+        assert all(call[2] == default_config.test_timeout_seconds for call in calls)
+
+        assert client.refresh_installed()[0] is True
+        assert len(calls) == 3
+        (repo_path / "package.json").write_text('{"dependencies":{"alpha":"2.0"}}\n')
+        assert client.refresh_installed()[0] is True
+        assert len(calls) == 6
+
+    def test_post_install_lockfile_content_is_cached(self, repo_path, default_config, monkeypatch):
+        (repo_path / "package.json").write_text("{}\n")
+        client = make_maintainer(repo_path, default_config).dependencies
+        calls = 0
+
+        def fake_run(command, cwd, timeout=None):
+            nonlocal calls
+            calls += 1
+            (repo_path / "package-lock.json").write_text('{"lockfileVersion":3}\n')
+            return True, "", ""
+
+        monkeypatch.setattr(gm, "run_command", fake_run)
+        assert client.refresh_installed()[0] is True
+        assert client.refresh_installed()[0] is True
+        assert calls == 1
+
+    def test_a_failed_refresh_is_not_cached(self, repo_path, default_config, monkeypatch):
+        (repo_path / "package.json").write_text("{}\n")
+        client = make_maintainer(repo_path, default_config).dependencies
+        calls = 0
+
+        def fake_run(command, cwd, timeout=None):
+            nonlocal calls
+            calls += 1
+            return (False, "", "missing package") if calls == 1 else (True, "", "")
+
+        monkeypatch.setattr(gm, "run_command", fake_run)
+        assert client.refresh_installed()[0] is False
+        assert client.refresh_installed()[0] is True
+        assert calls == 2
+
+
 class TestParseRegistryTimestamp:
     """Registry timestamps are read as UTC."""
 
@@ -1803,6 +1946,17 @@ class TestMaintainMergedPrCiMonitoring:
         assert status == gm.STATUS_SUCCESS
         warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
         assert warnings == [f"[{repo_path.name}] Verification fixed by AI"]
+
+    def test_dependency_refresh_precedes_verification(self, repo_path, default_config):
+        maintainer = self._maintainer(repo_path, default_config)
+        events = []
+        maintainer._refresh_dependencies = MagicMock(side_effect=lambda: events.append("refresh") or True)
+        maintainer.update_dependencies = MagicMock(return_value=(True, True))
+        maintainer.run_tests = MagicMock(side_effect=lambda: events.append("tests") or (gm.TESTS_PASSED, ""))
+        maintainer.commit_and_push = MagicMock(return_value=(True, True))
+        maintainer._handle_post_push_ci = MagicMock(return_value=True)
+        assert maintainer.maintain()[0] == gm.STATUS_SUCCESS
+        assert events == ["refresh", "tests"]
 
     def test_failed_dependency_update_still_monitors_ci(self, repo_path, default_config):
         maintainer = self._maintainer(repo_path, default_config)
@@ -3059,8 +3213,10 @@ class TestEveryRemoteChangeIsCounted:
 
         monkeypatch.setattr(gm, "run_git", fake_run_git)
         maintainer.git.reset_hard = MagicMock(return_value=(True, "", ""))
+        maintainer.git.record_own_commit = MagicMock(return_value=True)
         maintainer.commit_and_push("msg")
         assert maintainer.changed_remote is False
+        maintainer.git.record_own_commit.assert_not_called()
 
     def test_a_local_only_commit_does_not_count(self, repo_path, default_config, monkeypatch):
         maintainer = self._maintainer(repo_path, default_config, push_changes=False)
